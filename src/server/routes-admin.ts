@@ -1,0 +1,2029 @@
+import { Router } from 'express';
+import crypto from 'node:crypto';
+import { desc, eq, isNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { db } from '../db/index.ts';
+import {
+  adminPermissions,
+  adminRolePermissions,
+  adminRoles,
+  adminSessions,
+  adminUsers,
+  apiRequestLogs,
+  auditLogs,
+  entitlements,
+  integrationCredentials,
+  licences,
+  passwordResetTokens,
+  platformSettings,
+  subscriptionPlans,
+  syncQueue,
+  tenantSubscriptions,
+  tenants,
+} from '../db/schema.ts';
+import { getAllSettingsMap, getSettingValue, recordAuditLog } from './audit.ts';
+import {
+  requireAdminAuth,
+  requirePermission,
+  type AdminRequest,
+} from './auth-middleware.ts';
+import { callClientPlatformApi, retrySyncQueueItem } from './client-api.ts';
+import {
+  generateLicenceKey,
+  getPlatformKeyId,
+  getPlatformSigningSecret,
+  hashPassword,
+  sha256Hex,
+  signEntitlementPayload,
+  signPlatformRequest,
+  verifyEntitlementSignature,
+} from './crypto.ts';
+import {
+  buildSignableEntitlementObject,
+  issueSignedEntitlement,
+  provisionTenantIdempotent,
+  signEntitlementAsymmetricToken,
+} from './entitlements.ts';
+import {
+  getPublicJwtMetadata,
+  signAsymmetricJwt,
+  verifyAsymmetricJwt,
+} from './asymmetric-jwt.ts';
+
+export const adminRouter = Router();
+
+async function pushTenantEntitlementToClient(params: {
+  tenantId: string;
+  subscription?: typeof tenantSubscriptions.$inferSelect | null;
+  licence?: typeof licences.$inferSelect | null;
+  entitlement: typeof entitlements.$inferSelect;
+  eventType: string;
+  enqueueOnFailure?: boolean;
+}) {
+  const entitlementToken = signEntitlementAsymmetricToken(params.entitlement).token;
+  const clientSync = await callClientPlatformApi({
+    method: 'PUT',
+    path: `/api/v1/platform/tenants/${encodeURIComponent(params.tenantId)}/subscription`,
+    tenantId: params.tenantId,
+    eventType: params.eventType,
+    enqueueOnFailure: params.enqueueOnFailure ?? true,
+    body: {
+      tenantId: params.tenantId,
+      planCode: params.entitlement.planCode,
+      status: params.entitlement.status,
+      licenceKey: params.licence?.licenceKey ?? params.entitlement.licenceKey,
+      licence: params.licence ?? null,
+      subscription: params.subscription ?? null,
+      limits: {
+        maxUsers: params.entitlement.maxUsers,
+        maxPrimaryMailboxes: params.entitlement.maxPrimaryMailboxes,
+        maxConnectedAccounts: params.entitlement.maxConnectedAccounts,
+        maxTotalMailboxes: params.entitlement.maxTotalMailboxes,
+        storageLimitMb: params.entitlement.storageLimitMb,
+      },
+      features: params.entitlement.features,
+      entitlement: params.entitlement,
+      entitlementToken,
+    },
+  });
+
+  if (clientSync.ok) {
+    await db
+      .update(entitlements)
+      .set({ syncedToClientAt: new Date() })
+      .where(eq(entitlements.id, params.entitlement.id));
+  }
+
+  return clientSync;
+}
+
+// Every administrative endpoint requires verified session/token auth
+adminRouter.use(requireAdminAuth);
+
+// 1. Dashboard Overview
+adminRouter.get('/dashboard', requirePermission('dashboard.read'), async (_req: AdminRequest, res) => {
+  try {
+    const allTenants = await db.select().from(tenants).orderBy(desc(tenants.registeredAt));
+    const allPlans = await db.select().from(subscriptionPlans);
+    const allSubs = await db.select().from(tenantSubscriptions);
+    const allLicences = await db.select().from(licences);
+    const recentAudits = await db
+      .select()
+      .from(auditLogs)
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(10);
+    const recentLogs = await db
+      .select()
+      .from(apiRequestLogs)
+      .orderBy(desc(apiRequestLogs.createdAt))
+      .limit(50);
+    const queueItems = await db.select().from(syncQueue);
+    const clientBaseUrl = await getSettingValue<string>(
+      'client_api_base_url',
+      process.env['CLIENT_API_BASE_URL'] || '',
+    );
+
+    const planMap = new Map(allPlans.map((p) => [p.id, p]));
+
+    const totalTenants = allTenants.length;
+    const activeTenants = allTenants.filter((t) => t.status === 'active').length;
+    const suspendedTenants = allTenants.filter((t) => t.status === 'suspended').length;
+    const gracePeriodTenants = allTenants.filter((t) => t.status === 'grace_period').length;
+    const totalUsers = allTenants.reduce((acc, t) => acc + t.userCount, 0);
+    const totalPrimaryMailboxes = allTenants.reduce((acc, t) => acc + t.primaryMailboxCount, 0);
+    const totalConnectedMailboxes = allTenants.reduce((acc, t) => acc + t.connectedMailboxCount, 0);
+    const totalMailboxes = totalPrimaryMailboxes + totalConnectedMailboxes;
+
+    const activeSubscriptions = allSubs.filter((s) => s.status === 'active').length;
+    const freeTierSubscriptions = allSubs.filter((s) => {
+      const plan = planMap.get(s.planId);
+      return plan && plan.code === 'free' && s.status === 'active';
+    }).length;
+    const activeLicences = allLicences.filter((l) => l.status === 'active').length;
+
+    const failedApiRequests = recentLogs.filter((l) => l.statusCode === 0 || l.statusCode >= 400).length;
+    const lastSuccessfulSync = recentLogs.find((l) => l.statusCode >= 200 && l.statusCode < 300)?.createdAt ?? null;
+    const pendingQueueCount = queueItems.filter((q) => q.status === 'pending' || q.status === 'processing').length;
+    const failedQueueCount = queueItems.filter((q) => q.status === 'failed').length;
+
+    // Build 14-day tenant registration chart series
+    const today = new Date();
+    const dailyMap = new Map<string, { date: string; registered: number; mailboxes: number }>();
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(today);
+      d.setDate(today.getDate() - i);
+      const key = d.toISOString().slice(0, 10);
+      dailyMap.set(key, { date: key.slice(5), registered: 0, mailboxes: 0 });
+    }
+    for (const t of allTenants) {
+      const key = new Date(t.registeredAt).toISOString().slice(0, 10);
+      const entry = dailyMap.get(key);
+      if (entry) {
+        entry.registered += 1;
+        entry.mailboxes += t.primaryMailboxCount + t.connectedMailboxCount;
+      }
+    }
+
+    // Build tenant source breakdown
+    const localSourceCount = allTenants.filter((t) => t.source === 'admin_console').length;
+    const clientApiSourceCount = allTenants.filter((t) => t.source === 'client_api').length;
+
+    res.json({
+      summary: {
+        totalTenants,
+        activeTenants,
+        suspendedTenants,
+        gracePeriodTenants,
+        totalUsers,
+        totalPrimaryMailboxes,
+        totalConnectedMailboxes,
+        totalMailboxes,
+        activeSubscriptions,
+        freeTierSubscriptions,
+        activeLicences,
+        localSourceCount,
+        clientApiSourceCount,
+      },
+      integrationHealth: {
+        clientApiConfigured: Boolean(clientBaseUrl && clientBaseUrl.trim().length > 0),
+        clientApiBaseUrl: clientBaseUrl || null,
+        lastSuccessfulSync,
+        failedApiRequests,
+        pendingQueueCount,
+        failedQueueCount,
+        totalLoggedRequests: recentLogs.length,
+      },
+      charts: {
+        registrationsByDay: Array.from(dailyMap.values()),
+        statusBreakdown: [
+          { name: 'Active', value: activeTenants, color: '#16a34a' },
+          { name: 'Suspended', value: suspendedTenants, color: '#dc2626' },
+          { name: 'Grace period', value: gracePeriodTenants, color: '#d97706' },
+        ],
+        mailboxBreakdown: [
+          { name: 'Primary mailboxes', value: totalPrimaryMailboxes },
+          { name: 'Connected accounts', value: totalConnectedMailboxes },
+        ],
+      },
+      recentTenants: allTenants.slice(0, 6).map((t) => {
+        const sub = allSubs.find((s) => s.tenantId === t.tenantId);
+        const plan = sub ? planMap.get(sub.planId) : undefined;
+        return {
+          ...t,
+          planName: plan?.name || 'Unassigned',
+          planCode: plan?.code || 'none',
+        };
+      }),
+      recentActivities: recentAudits,
+    });
+  } catch (error) {
+    console.error('Dashboard load failed:', error);
+    res.status(500).json({ error: 'Unable to load dashboard data.' });
+  }
+});
+
+// 2. Tenant Management
+adminRouter.get('/tenants', requirePermission('tenants.read'), async (req: AdminRequest, res) => {
+  try {
+    const search = String(req.query['search'] || '').trim().toLowerCase();
+    const statusFilter = String(req.query['status'] || 'all').trim();
+
+    const rows = await db.select().from(tenants).orderBy(desc(tenants.registeredAt));
+    const subs = await db.select().from(tenantSubscriptions);
+    const plans = await db.select().from(subscriptionPlans);
+    const allLicences = await db.select().from(licences);
+
+    const planMap = new Map(plans.map((p) => [p.id, p]));
+    const subMap = new Map(subs.map((s) => [s.tenantId, s]));
+    const licenceMap = new Map<string, typeof allLicences[number]>();
+    for (const l of allLicences) {
+      const existing = licenceMap.get(l.tenantId);
+      if (!existing || l.issuedAt > existing.issuedAt) licenceMap.set(l.tenantId, l);
+    }
+
+    const enriched = rows
+      .map((t) => {
+        const sub = subMap.get(t.tenantId);
+        const plan = sub ? planMap.get(sub.planId) : undefined;
+        const licence = licenceMap.get(t.tenantId);
+        return {
+          ...t,
+          subscriptionStatus: sub?.status ?? 'none',
+          planId: plan?.id ?? null,
+          planCode: plan?.code ?? 'none',
+          planName: plan?.name ?? 'Unassigned',
+          maxUsers: sub?.customMaxUsers ?? plan?.maxUsers ?? 0,
+          maxConnectedAccounts: sub?.customMaxConnectedAccounts ?? plan?.maxConnectedAccounts ?? 0,
+          maxTotalMailboxes: sub?.customMaxTotalMailboxes ?? plan?.maxTotalMailboxes ?? 0,
+          storageLimitMb: sub?.customStorageLimitMb ?? plan?.storageLimitMb ?? 0,
+          licenceKey: licence?.licenceKey ?? null,
+          licenceStatus: licence?.status ?? null,
+        };
+      })
+      .filter((t) => {
+        if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+        if (!search) return true;
+        return (
+          t.tenantId.toLowerCase().includes(search) ||
+          t.organizationName.toLowerCase().includes(search) ||
+          t.primaryDomain.toLowerCase().includes(search) ||
+          t.contactEmail.toLowerCase().includes(search)
+        );
+      });
+
+    res.json({ tenants: enriched });
+  } catch (error) {
+    console.error('List tenants failed:', error);
+    res.status(500).json({ error: 'Unable to load tenant registry.' });
+  }
+});
+
+const createTenantSchema = z.object({
+  tenantId: z.string().min(3).max(120).regex(/^[a-zA-Z0-9._-]+$/, 'Tenant ID may only contain letters, numbers, dots, underscores, or hyphens').optional(),
+  organizationName: z.string().min(2).max(160),
+  primaryDomain: z.string().min(3).max(160),
+  contactEmail: z.string().email().max(200),
+  planCode: z.string().max(64).optional(),
+});
+
+adminRouter.post('/tenants', requirePermission('tenants.write'), async (req: AdminRequest, res) => {
+  try {
+    const parsed = createTenantSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid tenant details.' });
+      return;
+    }
+
+    const generatedId = `tnt_${crypto.randomUUID().slice(0, 12)}`;
+    const tenantId = parsed.data.tenantId?.trim() || generatedId;
+
+    const existing = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+    if (existing.length > 0) {
+      res.status(409).json({ error: `Duplicate tenant ID "${tenantId}" is not permitted.` });
+      return;
+    }
+
+    const result = await provisionTenantIdempotent({
+      tenantId,
+      organizationName: parsed.data.organizationName.trim(),
+      primaryDomain: parsed.data.primaryDomain.trim().toLowerCase(),
+      contactEmail: parsed.data.contactEmail.trim().toLowerCase(),
+      planCode: parsed.data.planCode,
+      source: 'admin_console',
+    });
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenant.created',
+      targetType: 'tenant',
+      targetId: tenantId,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { organizationName: result.tenant.organizationName, planCode: result.entitlement?.planCode },
+    });
+
+    // Attempt outbound signed entitlement & licence sync (queued automatically if client API offline)
+    const syncResult = result.entitlement
+      ? await pushTenantEntitlementToClient({
+          tenantId,
+          subscription: result.subscription,
+          licence: result.licence,
+          entitlement: result.entitlement,
+          eventType: 'entitlement.issued',
+          enqueueOnFailure: true,
+        })
+      : await callClientPlatformApi({
+          method: 'PUT',
+          path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/subscription`,
+          tenantId,
+          eventType: 'entitlement.issued',
+          enqueueOnFailure: true,
+          body: {
+            tenantId,
+            subscription: result.subscription,
+            licence: result.licence,
+            licenceKey: result.licence?.licenceKey ?? null,
+            entitlement: null,
+          },
+        });
+
+    res.status(201).json({ ...result, clientSync: syncResult });
+  } catch (error) {
+    console.error('Admin tenant create failed:', error);
+    res.status(500).json({ error: 'Unable to provision tenant.' });
+  }
+});
+
+adminRouter.get('/tenants/:tenantId', requirePermission('tenants.read'), async (req: AdminRequest, res) => {
+  try {
+    const tenantId = req.params['tenantId'];
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+    if (!tenant) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+    const [subscription] = await db
+      .select()
+      .from(tenantSubscriptions)
+      .where(eq(tenantSubscriptions.tenantId, tenantId));
+    const [plan] = subscription
+      ? await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, subscription.planId))
+      : [];
+    const tenantLicences = await db
+      .select()
+      .from(licences)
+      .where(eq(licences.tenantId, tenantId))
+      .orderBy(desc(licences.issuedAt));
+    const tenantEntitlements = await db
+      .select()
+      .from(entitlements)
+      .where(eq(entitlements.tenantId, tenantId))
+      .orderBy(desc(entitlements.version))
+      .limit(10);
+    const tenantAudits = await db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.targetId, tenantId))
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(20);
+
+    res.json({
+      tenant,
+      subscription: subscription ?? null,
+      plan: plan ?? null,
+      licences: tenantLicences,
+      entitlements: tenantEntitlements,
+      auditLogs: tenantAudits,
+    });
+  } catch (error) {
+    console.error('Get tenant detail failed:', error);
+    res.status(500).json({ error: 'Unable to load tenant details.' });
+  }
+});
+
+const suspendSchema = z.object({
+  reason: z.string().min(3).max(400),
+});
+
+adminRouter.post('/tenants/:tenantId/suspend', requirePermission('tenants.suspend'), async (req: AdminRequest, res) => {
+  try {
+    const tenantId = req.params['tenantId'];
+    const parsed = suspendSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a clear suspension reason (at least 3 characters).' });
+      return;
+    }
+    const [existing] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+    if (!existing) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(tenants)
+      .set({
+        status: 'suspended',
+        suspensionReason: parsed.data.reason.trim(),
+        suspendedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(tenants.tenantId, tenantId))
+      .returning();
+
+    await db
+      .update(tenantSubscriptions)
+      .set({ status: 'suspended', updatedAt: new Date() })
+      .where(eq(tenantSubscriptions.tenantId, tenantId));
+
+    const clientSync = await callClientPlatformApi({
+      method: 'PATCH',
+      path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/status`,
+      tenantId,
+      eventType: 'tenant.status_updated',
+      enqueueOnFailure: true,
+      body: { tenantId, status: 'suspended', reason: parsed.data.reason.trim(), preserveData: true },
+    });
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenant.suspended',
+      targetType: 'tenant',
+      targetId: tenantId,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { reason: parsed.data.reason.trim(), clientSynced: clientSync.ok, queued: clientSync.queued },
+    });
+
+    res.json({ tenant: updated, clientSync });
+  } catch (error) {
+    console.error('Suspend tenant failed:', error);
+    res.status(500).json({ error: 'Unable to suspend tenant.' });
+  }
+});
+
+adminRouter.post('/tenants/:tenantId/reactivate', requirePermission('tenants.suspend'), async (req: AdminRequest, res) => {
+  try {
+    const tenantId = req.params['tenantId'];
+    const [existing] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+    if (!existing) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(tenants)
+      .set({
+        status: 'active',
+        suspensionReason: null,
+        suspendedAt: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(tenants.tenantId, tenantId))
+      .returning();
+
+    await db
+      .update(tenantSubscriptions)
+      .set({ status: 'active', updatedAt: new Date() })
+      .where(eq(tenantSubscriptions.tenantId, tenantId));
+
+    const clientSync = await callClientPlatformApi({
+      method: 'PATCH',
+      path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/status`,
+      tenantId,
+      eventType: 'tenant.status_updated',
+      enqueueOnFailure: true,
+      body: { tenantId, status: 'active', reason: 'Reactivated by administrator' },
+    });
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenant.reactivated',
+      targetType: 'tenant',
+      targetId: tenantId,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { clientSynced: clientSync.ok, queued: clientSync.queued },
+    });
+
+    res.json({ tenant: updated, clientSync });
+  } catch (error) {
+    console.error('Reactivate tenant failed:', error);
+    res.status(500).json({ error: 'Unable to reactivate tenant.' });
+  }
+});
+
+adminRouter.post('/tenants/:tenantId/sync', requirePermission('integrations.manage'), async (req: AdminRequest, res) => {
+  try {
+    const tenantId = req.params['tenantId'];
+    const [existing] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+    if (!existing) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+
+    const result = await callClientPlatformApi({
+      method: 'GET',
+      path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/usage`,
+      tenantId,
+    });
+
+    // Persist synced aggregate usage counts and optional profile metadata from client API
+    if (result.ok && result.data && typeof result.data === 'object') {
+      const payload = result.data as Record<string, unknown>;
+      const usage = (payload['usage'] && typeof payload['usage'] === 'object'
+        ? payload['usage']
+        : payload) as Record<string, unknown>;
+      const profile = (payload['tenant'] && typeof payload['tenant'] === 'object'
+        ? payload['tenant']
+        : payload) as Record<string, unknown>;
+      const updates: Record<string, unknown> = { lastSyncedAt: new Date(), updatedAt: new Date() };
+      if (typeof usage['userCount'] === 'number') updates['userCount'] = Math.max(0, Math.floor(usage['userCount']));
+      if (typeof usage['primaryMailboxCount'] === 'number') {
+        updates['primaryMailboxCount'] = Math.max(0, Math.floor(usage['primaryMailboxCount']));
+      }
+      if (typeof usage['connectedMailboxCount'] === 'number') {
+        updates['connectedMailboxCount'] = Math.max(0, Math.floor(usage['connectedMailboxCount']));
+      }
+      if (typeof usage['storageUsedMb'] === 'number') {
+        updates['storageUsedMb'] = Math.max(0, Math.floor(usage['storageUsedMb']));
+      }
+      if (typeof profile['organizationName'] === 'string' && profile['organizationName'].trim()) {
+        updates['organizationName'] = profile['organizationName'].trim().slice(0, 160);
+      }
+      if (typeof profile['primaryDomain'] === 'string' && profile['primaryDomain'].trim()) {
+        updates['primaryDomain'] = profile['primaryDomain'].trim().toLowerCase().slice(0, 160);
+      }
+      if (typeof profile['contactEmail'] === 'string' && profile['contactEmail'].includes('@')) {
+        updates['contactEmail'] = profile['contactEmail'].trim().toLowerCase().slice(0, 200);
+      }
+      if (
+        typeof profile['status'] === 'string' &&
+        ['active', 'suspended', 'grace_period'].includes(profile['status'])
+      ) {
+        updates['status'] = profile['status'];
+      }
+      await db.update(tenants).set(updates).where(eq(tenants.tenantId, tenantId));
+    }
+
+    // Push latest entitlement & licence state so tenant limits stay aligned with the client app
+    const [sub] = await db
+      .select()
+      .from(tenantSubscriptions)
+      .where(eq(tenantSubscriptions.tenantId, tenantId));
+    const [latestLicence] = await db
+      .select()
+      .from(licences)
+      .where(eq(licences.tenantId, tenantId))
+      .orderBy(desc(licences.issuedAt))
+      .limit(1);
+    let [latestEntitlement] = await db
+      .select()
+      .from(entitlements)
+      .where(eq(entitlements.tenantId, tenantId))
+      .orderBy(desc(entitlements.version))
+      .limit(1);
+
+    if (!latestEntitlement && sub) {
+      const [plan] = await db
+        .select()
+        .from(subscriptionPlans)
+        .where(eq(subscriptionPlans.id, sub.planId));
+      if (plan) {
+        latestEntitlement = await issueSignedEntitlement({
+          tenantId,
+          licenceKey: latestLicence?.licenceKey || 'UNASSIGNED',
+          plan,
+          status: sub.status,
+          expiresAt: latestLicence?.expiresAt ?? sub.endsAt ?? null,
+          overrides: {
+            maxUsers: sub.customMaxUsers,
+            maxConnectedAccounts: sub.customMaxConnectedAccounts,
+            maxTotalMailboxes: sub.customMaxTotalMailboxes,
+            storageLimitMb: sub.customStorageLimitMb,
+          },
+        });
+      }
+    }
+
+    const entitlementSync = latestEntitlement
+      ? await pushTenantEntitlementToClient({
+          tenantId,
+          subscription: sub ?? null,
+          licence: latestLicence ?? null,
+          entitlement: latestEntitlement,
+          eventType: 'tenant.synced',
+          enqueueOnFailure: true,
+        })
+      : null;
+
+    const [refreshedTenant] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenant.synced',
+      targetType: 'tenant',
+      targetId: tenantId,
+      ipAddress: req.admin!.ipAddress,
+      result: result.ok || entitlementSync?.ok ? 'success' : 'failure',
+      details: {
+        usageOk: result.ok,
+        entitlementOk: entitlementSync?.ok ?? false,
+        entitlementQueued: entitlementSync?.queued ?? false,
+      },
+    });
+
+    res.json({ tenant: refreshedTenant ?? existing, result, entitlementSync });
+  } catch (error) {
+    console.error('Tenant sync failed:', error);
+    res.status(500).json({ error: 'Unable to synchronize tenant details.' });
+  }
+});
+
+// 3. Plans & Subscriptions
+adminRouter.get('/plans', requirePermission('plans.read'), async (_req: AdminRequest, res) => {
+  try {
+    const plans = await db.select().from(subscriptionPlans).orderBy(subscriptionPlans.priceMonthlyCents);
+    const sorted = [...plans].sort((a, b) => {
+      if (a.code === 'enterprise' && b.code !== 'enterprise') return 1;
+      if (b.code === 'enterprise' && a.code !== 'enterprise') return -1;
+      return a.priceMonthlyCents - b.priceMonthlyCents;
+    });
+    const subs = await db.select().from(tenantSubscriptions);
+    const enriched = sorted.map((p) => ({
+      ...p,
+      subscriberCount: subs.filter((s) => s.planId === p.id).length,
+    }));
+    res.json({ plans: enriched });
+  } catch (error) {
+    console.error('List plans failed:', error);
+    res.status(500).json({ error: 'Unable to load subscription plans.' });
+  }
+});
+
+const planSchema = z.object({
+  code: z.string().min(2).max(40).regex(/^[a-z0-9_]+$/),
+  name: z.string().min(2).max(100),
+  description: z.string().min(4).max(500),
+  maxUsers: z.number().int().min(1).max(100000),
+  maxPrimaryMailboxes: z.number().int().min(1).max(100000),
+  maxConnectedAccounts: z.number().int().min(0).max(100000),
+  maxTotalMailboxes: z.number().int().min(1).max(200000),
+  storageLimitMb: z.number().int().min(100).max(100000000),
+  priceMonthlyCents: z.number().int().min(0).max(10000000),
+  currency: z.string().length(3).default('USD'),
+  status: z.enum(['active', 'draft', 'archived']),
+  isPublic: z.boolean(),
+  features: z.object({
+    customDomains: z.boolean(),
+    externalImapSync: z.boolean(),
+    prioritySupport: z.boolean(),
+    auditExport: z.boolean(),
+    sso: z.boolean(),
+    apiAccess: z.boolean(),
+  }),
+});
+
+adminRouter.post('/plans', requirePermission('plans.write'), async (req: AdminRequest, res) => {
+  try {
+    const parsed = planSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid plan configuration.' });
+      return;
+    }
+    const [created] = await db.insert(subscriptionPlans).values(parsed.data).returning();
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'plan.created',
+      targetType: 'subscription_plan',
+      targetId: created.code,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { maxUsers: created.maxUsers, maxTotalMailboxes: created.maxTotalMailboxes },
+    });
+    res.status(201).json({ plan: created });
+  } catch (error) {
+    console.error('Create plan failed:', error);
+    res.status(500).json({ error: 'Unable to create plan. Plan code may already exist.' });
+  }
+});
+
+adminRouter.patch('/plans/:id', requirePermission('plans.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const parsed = planSchema.partial().safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid plan update.' });
+      return;
+    }
+    const [updated] = await db
+      .update(subscriptionPlans)
+      .set({ ...parsed.data, updatedAt: new Date() })
+      .where(eq(subscriptionPlans.id, id))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Plan not found.' });
+      return;
+    }
+
+    // Re-issue signed entitlements and push updated limits to every tenant on this plan
+    const subscribedTenants = await db
+      .select()
+      .from(tenantSubscriptions)
+      .where(eq(tenantSubscriptions.planId, updated.id));
+
+    let deliveredCount = 0;
+    let queuedCount = 0;
+
+    for (const sub of subscribedTenants) {
+      const [latestLicence] = await db
+        .select()
+        .from(licences)
+        .where(eq(licences.tenantId, sub.tenantId))
+        .orderBy(desc(licences.issuedAt))
+        .limit(1);
+
+      const newEntitlement = await issueSignedEntitlement({
+        tenantId: sub.tenantId,
+        licenceKey: latestLicence?.licenceKey || 'UNASSIGNED',
+        plan: updated,
+        status: sub.status,
+        expiresAt: latestLicence?.expiresAt ?? sub.endsAt ?? null,
+        overrides: {
+          maxUsers: sub.customMaxUsers,
+          maxConnectedAccounts: sub.customMaxConnectedAccounts,
+          maxTotalMailboxes: sub.customMaxTotalMailboxes,
+          storageLimitMb: sub.customStorageLimitMb,
+        },
+      });
+
+      const syncRes = await pushTenantEntitlementToClient({
+        tenantId: sub.tenantId,
+        subscription: sub,
+        licence: latestLicence ?? null,
+        entitlement: newEntitlement,
+        eventType: 'entitlement.updated',
+        enqueueOnFailure: true,
+      });
+
+      if (syncRes.ok) deliveredCount += 1;
+      else if (syncRes.queued) queuedCount += 1;
+    }
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'plan.updated',
+      targetType: 'subscription_plan',
+      targetId: updated.code,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: {
+        maxUsers: updated.maxUsers,
+        maxPrimaryMailboxes: updated.maxPrimaryMailboxes,
+        maxConnectedAccounts: updated.maxConnectedAccounts,
+        maxTotalMailboxes: updated.maxTotalMailboxes,
+        storageLimitMb: updated.storageLimitMb,
+        priceMonthlyCents: updated.priceMonthlyCents,
+        currency: updated.currency,
+        syncedTenants: subscribedTenants.length,
+        deliveredCount,
+        queuedCount,
+      },
+    });
+
+    res.json({
+      plan: updated,
+      syncedTenants: subscribedTenants.length,
+      deliveredCount,
+      queuedCount,
+    });
+  } catch (error) {
+    console.error('Update plan failed:', error);
+    res.status(500).json({ error: 'Unable to update subscription plan.' });
+  }
+});
+
+const assignSubscriptionSchema = z.object({
+  planId: z.number().int().positive(),
+  status: z.enum(['active', 'grace_period', 'suspended', 'cancelled']).default('active'),
+  customMaxUsers: z.number().int().min(1).nullable().optional(),
+  customMaxConnectedAccounts: z.number().int().min(0).nullable().optional(),
+  customMaxTotalMailboxes: z.number().int().min(1).nullable().optional(),
+  customStorageLimitMb: z.number().int().min(100).nullable().optional(),
+});
+
+adminRouter.put('/subscriptions/:tenantId', requirePermission('subscriptions.write'), async (req: AdminRequest, res) => {
+  try {
+    const tenantId = req.params['tenantId'];
+    const parsed = assignSubscriptionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid subscription update.' });
+      return;
+    }
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+    if (!tenant) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+    const [plan] = await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, parsed.data.planId));
+    if (!plan) {
+      res.status(404).json({ error: 'Plan not found.' });
+      return;
+    }
+
+    const [sub] = await db
+      .insert(tenantSubscriptions)
+      .values({
+        tenantId,
+        planId: plan.id,
+        status: parsed.data.status,
+        customMaxUsers: parsed.data.customMaxUsers ?? null,
+        customMaxConnectedAccounts: parsed.data.customMaxConnectedAccounts ?? null,
+        customMaxTotalMailboxes: parsed.data.customMaxTotalMailboxes ?? null,
+        customStorageLimitMb: parsed.data.customStorageLimitMb ?? null,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: tenantSubscriptions.tenantId,
+        set: {
+          planId: plan.id,
+          status: parsed.data.status,
+          customMaxUsers: parsed.data.customMaxUsers ?? null,
+          customMaxConnectedAccounts: parsed.data.customMaxConnectedAccounts ?? null,
+          customMaxTotalMailboxes: parsed.data.customMaxTotalMailboxes ?? null,
+          customStorageLimitMb: parsed.data.customStorageLimitMb ?? null,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+
+    const [latestLicence] = await db
+      .select()
+      .from(licences)
+      .where(eq(licences.tenantId, tenantId))
+      .orderBy(desc(licences.issuedAt))
+      .limit(1);
+
+    const entitlement = await issueSignedEntitlement({
+      tenantId,
+      licenceKey: latestLicence?.licenceKey || 'UNASSIGNED',
+      plan,
+      status: sub.status,
+      overrides: {
+        maxUsers: sub.customMaxUsers,
+        maxConnectedAccounts: sub.customMaxConnectedAccounts,
+        maxTotalMailboxes: sub.customMaxTotalMailboxes,
+        storageLimitMb: sub.customStorageLimitMb,
+      },
+    });
+
+    const clientSync = await pushTenantEntitlementToClient({
+      tenantId,
+      subscription: sub,
+      licence: latestLicence ?? null,
+      entitlement,
+      eventType: 'subscription.updated',
+      enqueueOnFailure: true,
+    });
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'subscription.updated',
+      targetType: 'tenant',
+      targetId: tenantId,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { planCode: plan.code, entitlementVersion: entitlement.version, queued: clientSync.queued },
+    });
+
+    res.json({ subscription: sub, entitlement, clientSync });
+  } catch (error) {
+    console.error('Subscription update failed:', error);
+    res.status(500).json({ error: 'Unable to update tenant subscription.' });
+  }
+});
+
+// 4. Licences Management
+adminRouter.get('/licences', requirePermission('licences.read'), async (_req: AdminRequest, res) => {
+  try {
+    const rows = await db.select().from(licences).orderBy(desc(licences.issuedAt));
+    const allTenants = await db.select().from(tenants);
+    const allPlans = await db.select().from(subscriptionPlans);
+    const allEntitlements = await db.select().from(entitlements).orderBy(desc(entitlements.version));
+    const tenantMap = new Map(allTenants.map((t) => [t.tenantId, t]));
+    const planMap = new Map(allPlans.map((p) => [p.id, p]));
+    const entByLicenceKey = new Map<string, typeof allEntitlements[number]>();
+    const entByTenant = new Map<string, typeof allEntitlements[number]>();
+    for (const ent of allEntitlements) {
+      if (!entByLicenceKey.has(ent.licenceKey)) entByLicenceKey.set(ent.licenceKey, ent);
+      if (!entByTenant.has(ent.tenantId)) entByTenant.set(ent.tenantId, ent);
+    }
+    res.json({
+      licences: rows.map((l) => {
+        const latestEnt = entByLicenceKey.get(l.licenceKey) ?? entByTenant.get(l.tenantId) ?? null;
+        return {
+          ...l,
+          organizationName: tenantMap.get(l.tenantId)?.organizationName || l.tenantId,
+          planName: planMap.get(l.planId)?.name || 'Unknown',
+          planCode: planMap.get(l.planId)?.code || 'unknown',
+          syncedToClientAt: latestEnt?.syncedToClientAt ?? null,
+          entitlementVersion: latestEnt?.version ?? null,
+        };
+      }),
+    });
+  } catch (error) {
+    console.error('List licences failed:', error);
+    res.status(500).json({ error: 'Unable to load licences.' });
+  }
+});
+
+const createLicenceSchema = z.object({
+  tenantId: z.string().min(2),
+  planId: z.number().int().positive(),
+  expiresAt: z.string().datetime().nullable().optional(),
+  notes: z.string().max(400).optional(),
+});
+
+adminRouter.post('/licences', requirePermission('licences.write'), async (req: AdminRequest, res) => {
+  try {
+    const parsed = createLicenceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid licence payload.' });
+      return;
+    }
+    const [plan] = await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, parsed.data.planId));
+    if (!plan) {
+      res.status(404).json({ error: 'Plan not found.' });
+      return;
+    }
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.tenantId, parsed.data.tenantId));
+    if (!tenant) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+    const now = new Date();
+    const expiresAt = parsed.data.expiresAt ? new Date(parsed.data.expiresAt) : null;
+    const licenceKey = generateLicenceKey();
+    const signature = signEntitlementPayload({
+      licenceKey,
+      tenantId: tenant.tenantId,
+      planCode: plan.code,
+      status: 'active',
+      issuedAt: now.toISOString(),
+      expiresAt: expiresAt ? expiresAt.toISOString() : null,
+    });
+
+    const [created] = await db
+      .insert(licences)
+      .values({
+        licenceKey,
+        tenantId: tenant.tenantId,
+        planId: plan.id,
+        status: 'active',
+        issuedAt: now,
+        expiresAt,
+        signature,
+        notes: parsed.data.notes || null,
+      })
+      .returning();
+
+    // Reflect the provisioned licence's plan and expiry immediately on the tenant account subscription
+    const [subscription] = await db
+      .insert(tenantSubscriptions)
+      .values({
+        tenantId: tenant.tenantId,
+        planId: plan.id,
+        status: 'active',
+        startsAt: now,
+        endsAt: expiresAt,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: tenantSubscriptions.tenantId,
+        set: {
+          planId: plan.id,
+          status: 'active',
+          endsAt: expiresAt,
+          updatedAt: now,
+        },
+      })
+      .returning();
+
+    const entitlement = await issueSignedEntitlement({
+      tenantId: tenant.tenantId,
+      licenceKey: created.licenceKey,
+      plan,
+      status: 'active',
+      expiresAt,
+    });
+
+    const clientSync = await pushTenantEntitlementToClient({
+      tenantId: tenant.tenantId,
+      subscription,
+      licence: created,
+      entitlement,
+      eventType: 'licence.issued',
+      enqueueOnFailure: true,
+    });
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'licence.created',
+      targetType: 'licence',
+      targetId: created.licenceKey,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: {
+        tenantId: tenant.tenantId,
+        planCode: plan.code,
+        clientSynced: clientSync.ok,
+        queued: clientSync.queued,
+      },
+    });
+
+    res.status(201).json({ licence: created, subscription, entitlement, clientSync });
+  } catch (error) {
+    console.error('Create licence failed:', error);
+    res.status(500).json({ error: 'Unable to issue licence.' });
+  }
+});
+
+adminRouter.post('/licences/sync-active', requirePermission('licences.write'), async (req: AdminRequest, res) => {
+  try {
+    const allLicences = await db.select().from(licences).orderBy(desc(licences.issuedAt));
+    const activeByTenant = new Map<string, typeof allLicences[number]>();
+    for (const lic of allLicences) {
+      if (lic.status === 'active' && !activeByTenant.has(lic.tenantId)) {
+        activeByTenant.set(lic.tenantId, lic);
+      }
+    }
+
+    let delivered = 0;
+    let queued = 0;
+    const results: Array<{
+      licenceKey: string;
+      tenantId: string;
+      valid: boolean;
+      status: string;
+      signatureVerified: boolean;
+      ok: boolean;
+      queued: boolean;
+      error?: string;
+    }> = [];
+
+    for (const lic of activeByTenant.values()) {
+      const [sub] = await db
+        .select()
+        .from(tenantSubscriptions)
+        .where(eq(tenantSubscriptions.tenantId, lic.tenantId));
+      const [plan] = await db
+        .select()
+        .from(subscriptionPlans)
+        .where(eq(subscriptionPlans.id, lic.planId));
+      let [entitlement] = await db
+        .select()
+        .from(entitlements)
+        .where(eq(entitlements.licenceKey, lic.licenceKey))
+        .orderBy(desc(entitlements.version))
+        .limit(1);
+
+      const expired = lic.expiresAt !== null && lic.expiresAt < new Date();
+      const effectiveStatus = expired ? 'expired' : lic.status;
+
+      if (!entitlement && plan) {
+        entitlement = await issueSignedEntitlement({
+          tenantId: lic.tenantId,
+          licenceKey: lic.licenceKey,
+          plan,
+          status: effectiveStatus,
+          expiresAt: lic.expiresAt,
+          overrides: sub
+            ? {
+                maxUsers: sub.customMaxUsers,
+                maxConnectedAccounts: sub.customMaxConnectedAccounts,
+                maxTotalMailboxes: sub.customMaxTotalMailboxes,
+                storageLimitMb: sub.customStorageLimitMb,
+              }
+            : undefined,
+        });
+      }
+
+      let signatureVerified = true;
+      if (entitlement) {
+        const signable = buildSignableEntitlementObject({
+          tenantId: entitlement.tenantId,
+          licenceKey: entitlement.licenceKey,
+          planCode: entitlement.planCode,
+          maxUsers: entitlement.maxUsers,
+          maxPrimaryMailboxes: entitlement.maxPrimaryMailboxes,
+          maxConnectedAccounts: entitlement.maxConnectedAccounts,
+          maxTotalMailboxes: entitlement.maxTotalMailboxes,
+          storageLimitMb: entitlement.storageLimitMb,
+          features: entitlement.features,
+          status: entitlement.status,
+          version: entitlement.version,
+          issuedAt: entitlement.issuedAt,
+          expiresAt: entitlement.expiresAt,
+        });
+        signatureVerified = verifyEntitlementSignature(signable, entitlement.signature);
+      }
+
+      const syncRes = entitlement
+        ? await pushTenantEntitlementToClient({
+            tenantId: lic.tenantId,
+            subscription: sub ?? null,
+            licence: lic,
+            entitlement,
+            eventType: 'licence.synced',
+            enqueueOnFailure: true,
+          })
+        : { ok: false, queued: false, error: 'Missing plan or entitlement record.' };
+
+      if (syncRes.ok) delivered += 1;
+      else if (syncRes.queued) queued += 1;
+
+      results.push({
+        licenceKey: lic.licenceKey,
+        tenantId: lic.tenantId,
+        valid: effectiveStatus === 'active' && signatureVerified,
+        status: effectiveStatus,
+        signatureVerified,
+        ok: syncRes.ok,
+        queued: syncRes.queued,
+        error: syncRes.error,
+      });
+    }
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'licence.bulk_synced',
+      targetType: 'licence',
+      targetId: 'active_tenants',
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { total: results.length, delivered, queued },
+    });
+
+    res.json({ total: results.length, delivered, queued, results });
+  } catch (error) {
+    console.error('Bulk licence sync failed:', error);
+    res.status(500).json({ error: 'Unable to synchronize active licences.' });
+  }
+});
+
+adminRouter.post('/licences/:id/sync', requirePermission('licences.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const [licence] = await db.select().from(licences).where(eq(licences.id, id));
+    if (!licence) {
+      res.status(404).json({ error: 'Licence not found.' });
+      return;
+    }
+
+    const [sub] = await db
+      .select()
+      .from(tenantSubscriptions)
+      .where(eq(tenantSubscriptions.tenantId, licence.tenantId));
+    const [plan] = await db
+      .select()
+      .from(subscriptionPlans)
+      .where(eq(subscriptionPlans.id, licence.planId));
+
+    const expired = licence.expiresAt !== null && licence.expiresAt < new Date();
+    const effectiveStatus = expired ? 'expired' : licence.status;
+
+    let [entitlement] = await db
+      .select()
+      .from(entitlements)
+      .where(eq(entitlements.licenceKey, licence.licenceKey))
+      .orderBy(desc(entitlements.version))
+      .limit(1);
+
+    if (!entitlement && plan) {
+      entitlement = await issueSignedEntitlement({
+        tenantId: licence.tenantId,
+        licenceKey: licence.licenceKey,
+        plan,
+        status: effectiveStatus,
+        expiresAt: licence.expiresAt,
+        overrides: sub
+          ? {
+              maxUsers: sub.customMaxUsers,
+              maxConnectedAccounts: sub.customMaxConnectedAccounts,
+              maxTotalMailboxes: sub.customMaxTotalMailboxes,
+              storageLimitMb: sub.customStorageLimitMb,
+            }
+          : undefined,
+      });
+    }
+
+    let signatureVerified = true;
+    if (entitlement) {
+      const signable = buildSignableEntitlementObject({
+        tenantId: entitlement.tenantId,
+        licenceKey: entitlement.licenceKey,
+        planCode: entitlement.planCode,
+        maxUsers: entitlement.maxUsers,
+        maxPrimaryMailboxes: entitlement.maxPrimaryMailboxes,
+        maxConnectedAccounts: entitlement.maxConnectedAccounts,
+        maxTotalMailboxes: entitlement.maxTotalMailboxes,
+        storageLimitMb: entitlement.storageLimitMb,
+        features: entitlement.features,
+        status: entitlement.status,
+        version: entitlement.version,
+        issuedAt: entitlement.issuedAt,
+        expiresAt: entitlement.expiresAt,
+      });
+      signatureVerified = verifyEntitlementSignature(signable, entitlement.signature);
+    }
+
+    const clientSync = entitlement
+      ? await pushTenantEntitlementToClient({
+          tenantId: licence.tenantId,
+          subscription: sub ?? null,
+          licence,
+          entitlement,
+          eventType: 'licence.synced',
+          enqueueOnFailure: true,
+        })
+      : { ok: false, configured: false, queued: false, error: 'No entitlement record available for this licence.' };
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'licence.synced',
+      targetType: 'licence',
+      targetId: licence.licenceKey,
+      ipAddress: req.admin!.ipAddress,
+      result: clientSync.ok ? 'success' : 'failure',
+      details: {
+        tenantId: licence.tenantId,
+        valid: effectiveStatus === 'active' && signatureVerified,
+        signatureVerified,
+        queued: clientSync.queued,
+      },
+    });
+
+    res.json({
+      licence,
+      valid: effectiveStatus === 'active' && signatureVerified,
+      status: effectiveStatus,
+      signatureVerified,
+      entitlement: entitlement ?? null,
+      clientSync,
+    });
+  } catch (error) {
+    console.error('Licence sync failed:', error);
+    res.status(500).json({ error: 'Unable to synchronize licence.' });
+  }
+});
+
+adminRouter.post('/licences/:id/status', requirePermission('licences.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const status = String(req.body?.status || '');
+    if (!['active', 'suspended', 'revoked', 'expired'].includes(status)) {
+      res.status(400).json({ error: 'Invalid licence status.' });
+      return;
+    }
+    const [updated] = await db
+      .update(licences)
+      .set({ status, updatedAt: new Date() })
+      .where(eq(licences.id, id))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Licence not found.' });
+      return;
+    }
+
+    const subStatus =
+      status === 'active'
+        ? 'active'
+        : status === 'suspended'
+          ? 'suspended'
+          : status === 'revoked'
+            ? 'cancelled'
+            : 'grace_period';
+
+    const [sub] = await db
+      .update(tenantSubscriptions)
+      .set({ status: subStatus, updatedAt: new Date() })
+      .where(eq(tenantSubscriptions.tenantId, updated.tenantId))
+      .returning();
+
+    const [plan] = await db
+      .select()
+      .from(subscriptionPlans)
+      .where(eq(subscriptionPlans.id, updated.planId));
+
+    const entitlement = plan
+      ? await issueSignedEntitlement({
+          tenantId: updated.tenantId,
+          licenceKey: updated.licenceKey,
+          plan,
+          status: updated.status,
+          expiresAt: updated.expiresAt,
+          overrides: sub
+            ? {
+                maxUsers: sub.customMaxUsers,
+                maxConnectedAccounts: sub.customMaxConnectedAccounts,
+                maxTotalMailboxes: sub.customMaxTotalMailboxes,
+                storageLimitMb: sub.customStorageLimitMb,
+              }
+            : undefined,
+        })
+      : null;
+
+    const clientSync = entitlement
+      ? await pushTenantEntitlementToClient({
+          tenantId: updated.tenantId,
+          subscription: sub ?? null,
+          licence: updated,
+          entitlement,
+          eventType: 'licence.status_updated',
+          enqueueOnFailure: true,
+        })
+      : null;
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: `licence.${status}`,
+      targetType: 'licence',
+      targetId: updated.licenceKey,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { clientSynced: clientSync?.ok ?? false, queued: clientSync?.queued ?? false },
+    });
+    res.json({ licence: updated, entitlement, clientSync });
+  } catch (error) {
+    console.error('Licence status update failed:', error);
+    res.status(500).json({ error: 'Unable to update licence status.' });
+  }
+});
+
+adminRouter.post('/licences/:id/renew', requirePermission('licences.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const months = Math.min(Math.max(Number(req.body?.months || 12), 1), 60);
+    const [existing] = await db.select().from(licences).where(eq(licences.id, id));
+    if (!existing) {
+      res.status(404).json({ error: 'Licence not found.' });
+      return;
+    }
+    const baseDate = existing.expiresAt && existing.expiresAt > new Date() ? existing.expiresAt : new Date();
+    const newExpiry = new Date(baseDate);
+    newExpiry.setMonth(newExpiry.getMonth() + months);
+
+    const [updated] = await db
+      .update(licences)
+      .set({ status: 'active', expiresAt: newExpiry, renewedAt: new Date(), updatedAt: new Date() })
+      .where(eq(licences.id, id))
+      .returning();
+
+    const [sub] = await db
+      .update(tenantSubscriptions)
+      .set({ status: 'active', endsAt: newExpiry, updatedAt: new Date() })
+      .where(eq(tenantSubscriptions.tenantId, updated.tenantId))
+      .returning();
+
+    const [plan] = await db
+      .select()
+      .from(subscriptionPlans)
+      .where(eq(subscriptionPlans.id, updated.planId));
+
+    const entitlement = plan
+      ? await issueSignedEntitlement({
+          tenantId: updated.tenantId,
+          licenceKey: updated.licenceKey,
+          plan,
+          status: 'active',
+          expiresAt: newExpiry,
+          overrides: sub
+            ? {
+                maxUsers: sub.customMaxUsers,
+                maxConnectedAccounts: sub.customMaxConnectedAccounts,
+                maxTotalMailboxes: sub.customMaxTotalMailboxes,
+                storageLimitMb: sub.customStorageLimitMb,
+              }
+            : undefined,
+        })
+      : null;
+
+    const clientSync = entitlement
+      ? await pushTenantEntitlementToClient({
+          tenantId: updated.tenantId,
+          subscription: sub ?? null,
+          licence: updated,
+          entitlement,
+          eventType: 'licence.renewed',
+          enqueueOnFailure: true,
+        })
+      : null;
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'licence.renewed',
+      targetType: 'licence',
+      targetId: updated.licenceKey,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: {
+        months,
+        expiresAt: newExpiry.toISOString(),
+        clientSynced: clientSync?.ok ?? false,
+        queued: clientSync?.queued ?? false,
+      },
+    });
+    res.json({ licence: updated, entitlement, clientSync });
+  } catch (error) {
+    console.error('Licence renewal failed:', error);
+    res.status(500).json({ error: 'Unable to renew licence.' });
+  }
+});
+
+adminRouter.post('/licences/validate', requirePermission('licences.read'), async (req: AdminRequest, res) => {
+  try {
+    const licenceKey = String(req.body?.licenceKey || '').trim();
+    const [licence] = await db.select().from(licences).where(eq(licences.licenceKey, licenceKey));
+    if (!licence) {
+      res.json({ valid: false, reason: 'Licence key not found.' });
+      return;
+    }
+    const [entitlement] = await db
+      .select()
+      .from(entitlements)
+      .where(eq(entitlements.licenceKey, licence.licenceKey))
+      .orderBy(desc(entitlements.version))
+      .limit(1);
+
+    const expired = licence.expiresAt !== null && licence.expiresAt < new Date();
+    let signatureVerified = true;
+    if (entitlement) {
+      const signable = buildSignableEntitlementObject({
+        tenantId: entitlement.tenantId,
+        licenceKey: entitlement.licenceKey,
+        planCode: entitlement.planCode,
+        maxUsers: entitlement.maxUsers,
+        maxPrimaryMailboxes: entitlement.maxPrimaryMailboxes,
+        maxConnectedAccounts: entitlement.maxConnectedAccounts,
+        maxTotalMailboxes: entitlement.maxTotalMailboxes,
+        storageLimitMb: entitlement.storageLimitMb,
+        features: entitlement.features,
+        status: entitlement.status,
+        version: entitlement.version,
+        issuedAt: entitlement.issuedAt,
+        expiresAt: entitlement.expiresAt,
+      });
+      signatureVerified = verifyEntitlementSignature(signable, entitlement.signature);
+    }
+
+    res.json({
+      valid: licence.status === 'active' && !expired && signatureVerified,
+      status: expired ? 'expired' : licence.status,
+      signatureVerified,
+      licence,
+      entitlement: entitlement ?? null,
+    });
+  } catch (error) {
+    console.error('Licence validation error:', error);
+    res.status(500).json({ error: 'Unable to validate licence.' });
+  }
+});
+
+// 5. Administrators & RBAC
+adminRouter.get('/roles', requirePermission('admins.read'), async (_req: AdminRequest, res) => {
+  try {
+    const roles = await db.select().from(adminRoles).orderBy(desc(adminRoles.rank));
+    const permissions = await db.select().from(adminPermissions).orderBy(adminPermissions.category, adminPermissions.code);
+    const mappings = await db.select().from(adminRolePermissions);
+    res.json({
+      roles: roles.map((r) => ({
+        ...r,
+        permissionCodes: mappings
+          .filter((m) => m.roleId === r.id)
+          .map((m) => permissions.find((p) => p.id === m.permissionId)?.code)
+          .filter(Boolean),
+      })),
+      permissions,
+    });
+  } catch (error) {
+    console.error('List roles failed:', error);
+    res.status(500).json({ error: 'Unable to load RBAC roles.' });
+  }
+});
+
+adminRouter.get('/administrators', requirePermission('admins.read'), async (_req: AdminRequest, res) => {
+  try {
+    const rows = await db
+      .select({
+        id: adminUsers.id,
+        email: adminUsers.email,
+        fullName: adminUsers.fullName,
+        status: adminUsers.status,
+        mfaEnabled: adminUsers.mfaEnabled,
+        failedLoginAttempts: adminUsers.failedLoginAttempts,
+        lockedUntil: adminUsers.lockedUntil,
+        lastLoginAt: adminUsers.lastLoginAt,
+        lastLoginIp: adminUsers.lastLoginIp,
+        createdAt: adminUsers.createdAt,
+        roleId: adminRoles.id,
+        roleCode: adminRoles.code,
+        roleName: adminRoles.name,
+      })
+      .from(adminUsers)
+      .innerJoin(adminRoles, eq(adminUsers.roleId, adminRoles.id))
+      .orderBy(adminUsers.id);
+
+    const activeSessions = await db
+      .select({
+        adminUserId: adminSessions.adminUserId,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(adminSessions)
+      .where(isNull(adminSessions.revokedAt))
+      .groupBy(adminSessions.adminUserId);
+
+    const sessionMap = new Map(activeSessions.map((s) => [s.adminUserId, s.count]));
+    res.json({
+      administrators: rows.map((u) => ({
+        ...u,
+        activeSessionCount: sessionMap.get(u.id) ?? 0,
+      })),
+    });
+  } catch (error) {
+    console.error('List admins failed:', error);
+    res.status(500).json({ error: 'Unable to load administrators.' });
+  }
+});
+
+const createAdminSchema = z.object({
+  email: z.string().email().max(200),
+  fullName: z.string().min(2).max(120),
+  roleId: z.number().int().positive(),
+  password: z.string().min(10).max(128).optional(),
+});
+
+adminRouter.post('/administrators', requirePermission('admins.write'), async (req: AdminRequest, res) => {
+  try {
+    const parsed = createAdminSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid administrator input.' });
+      return;
+    }
+    const email = parsed.data.email.toLowerCase().trim();
+    const existing = await db.select().from(adminUsers).where(eq(adminUsers.email, email));
+    if (existing.length > 0) {
+      res.status(409).json({ error: 'An administrator with that email already exists.' });
+      return;
+    }
+    const passwordHash = parsed.data.password ? await hashPassword(parsed.data.password) : null;
+    const [created] = await db
+      .insert(adminUsers)
+      .values({
+        email,
+        fullName: parsed.data.fullName.trim(),
+        roleId: parsed.data.roleId,
+        passwordHash,
+        status: 'active',
+      })
+      .returning({
+        id: adminUsers.id,
+        email: adminUsers.email,
+        fullName: adminUsers.fullName,
+        roleId: adminUsers.roleId,
+        status: adminUsers.status,
+      });
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'admin.user_created',
+      targetType: 'admin_user',
+      targetId: String(created.id),
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { email: created.email, roleId: created.roleId },
+    });
+    res.status(201).json({ administrator: created });
+  } catch (error) {
+    console.error('Create admin failed:', error);
+    res.status(500).json({ error: 'Unable to create administrator account.' });
+  }
+});
+
+adminRouter.patch('/administrators/:id', requirePermission('admins.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const updates: Record<string, unknown> = { updatedAt: new Date() };
+    if (typeof req.body?.roleId === 'number') updates['roleId'] = req.body.roleId;
+    if (typeof req.body?.status === 'string' && ['active', 'disabled'].includes(req.body.status)) {
+      if (id === req.admin!.id && req.body.status === 'disabled') {
+        res.status(400).json({ error: 'You cannot disable your own active Super Administrator account.' });
+        return;
+      }
+      updates['status'] = req.body.status;
+      if (req.body.status === 'active') {
+        updates['failedLoginAttempts'] = 0;
+        updates['lockedUntil'] = null;
+      }
+    }
+    const [updated] = await db
+      .update(adminUsers)
+      .set(updates)
+      .where(eq(adminUsers.id, id))
+      .returning({
+        id: adminUsers.id,
+        email: adminUsers.email,
+        roleId: adminUsers.roleId,
+        status: adminUsers.status,
+      });
+    if (!updated) {
+      res.status(404).json({ error: 'Administrator not found.' });
+      return;
+    }
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'admin.role_or_status_changed',
+      targetType: 'admin_user',
+      targetId: String(updated.id),
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: updates,
+    });
+    res.json({ administrator: updated });
+  } catch (error) {
+    console.error('Update admin failed:', error);
+    res.status(500).json({ error: 'Unable to update administrator.' });
+  }
+});
+
+adminRouter.post('/administrators/:id/sessions/revoke', requirePermission('admins.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    await db
+      .update(adminSessions)
+      .set({ revokedAt: new Date() })
+      .where(eq(adminSessions.adminUserId, id));
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'admin.sessions_revoked',
+      targetType: 'admin_user',
+      targetId: String(id),
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Revoke sessions failed:', error);
+    res.status(500).json({ error: 'Unable to revoke sessions.' });
+  }
+});
+
+adminRouter.post('/administrators/:id/reset-link', requirePermission('admins.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const [user] = await db.select().from(adminUsers).where(eq(adminUsers.id, id));
+    if (!user) {
+      res.status(404).json({ error: 'Administrator not found.' });
+      return;
+    }
+    const token = crypto.randomBytes(24).toString('base64url');
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+    await db.insert(passwordResetTokens).values({
+      adminUserId: user.id,
+      tokenHash: sha256Hex(token),
+      expiresAt,
+    });
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'admin.password_reset_token_issued',
+      targetType: 'admin_user',
+      targetId: String(user.id),
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+    });
+    res.json({ token, expiresAt, email: user.email });
+  } catch (error) {
+    console.error('Issue reset token failed:', error);
+    res.status(500).json({ error: 'Unable to generate reset token.' });
+  }
+});
+
+// 6. Platform Integration & Monitoring
+adminRouter.get('/integrations/overview', requirePermission('integrations.read'), async (_req: AdminRequest, res) => {
+  try {
+    const credentials = await db.select().from(integrationCredentials).orderBy(integrationCredentials.id);
+    const logs = await db.select().from(apiRequestLogs).orderBy(desc(apiRequestLogs.createdAt)).limit(60);
+    const queue = await db.select().from(syncQueue).orderBy(desc(syncQueue.createdAt)).limit(50);
+    const clientBaseUrl = await getSettingValue<string>(
+      'client_api_base_url',
+      process.env['CLIENT_API_BASE_URL'] || '',
+    );
+    const lastSuccess = logs.find((l) => l.statusCode >= 200 && l.statusCode < 300)?.createdAt ?? null;
+    res.json({
+      clientApiConfigured: Boolean(clientBaseUrl && clientBaseUrl.trim().length > 0),
+      clientApiBaseUrl: clientBaseUrl || null,
+      lastSuccessfulSync: lastSuccess,
+      inboundKeyId: getPlatformKeyId(),
+      jwtConfig: getPublicJwtMetadata(),
+      credentials,
+      logs,
+      syncQueue: queue,
+    });
+  } catch (error) {
+    console.error('Integration overview failed:', error);
+    res.status(500).json({ error: 'Unable to load integration monitoring.' });
+  }
+});
+
+// Public Key & JWT metadata for pasting into MailHarbor's PLATFORM_ADMIN_PUBLIC_KEY_PEM (NEVER exposes private key!)
+adminRouter.get('/integrations/jwt-config', requirePermission('integrations.read'), (_req: AdminRequest, res) => {
+  res.json(getPublicJwtMetadata());
+});
+
+// Live self-test of asymmetric JWT signing & verification matching MailHarbor's contract
+adminRouter.post('/integrations/test-jwt-roundtrip', requirePermission('integrations.manage'), async (req: AdminRequest, res) => {
+  try {
+    const meta = getPublicJwtMetadata();
+    const method = String(req.body?.method || 'GET');
+    const path = String(req.body?.path || '/api/v1/platform/health');
+    const sampleBody = method === 'GET' ? '' : JSON.stringify({ planCode: 'free', maxUsers: 1, maxTotalMailboxes: 4 });
+    const signed = signAsymmetricJwt({
+      method,
+      path,
+      bodyHash: sha256Hex(sampleBody),
+    });
+    const verification = verifyAsymmetricJwt(signed.token, {
+      publicKeyPem: meta.publicKeyPem,
+      expectedIssuer: meta.issuer,
+      expectedAudience: meta.audience,
+      allowedAlgorithms: [meta.algorithm],
+    });
+    res.json({
+      algorithm: meta.algorithm,
+      keyId: meta.keyId,
+      issuer: meta.issuer,
+      audience: meta.audience,
+      header: signed.header,
+      payload: signed.payload,
+      tokenPreview: `${signed.token.slice(0, 48)}…${signed.token.slice(-18)}`,
+      verification,
+    });
+  } catch (error) {
+    console.error('JWT roundtrip test failed:', error);
+    res.status(500).json({ error: 'Unable to run asymmetric JWT verification test.' });
+  }
+});
+
+adminRouter.post('/integrations/probe', requirePermission('integrations.manage'), async (req: AdminRequest, res) => {
+  try {
+    const result = await callClientPlatformApi({
+      method: 'GET',
+      path: '/api/v1/platform/health',
+    });
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'integration.health_probed',
+      targetType: 'client_api',
+      ipAddress: req.admin!.ipAddress,
+      result: result.ok ? 'success' : 'failure',
+      details: { statusCode: result.statusCode, error: result.error ?? null },
+    });
+    res.json({ result });
+  } catch (error) {
+    console.error('Probe failed:', error);
+    res.status(500).json({ error: 'Unable to probe client API.' });
+  }
+});
+
+adminRouter.post('/integrations/sync-queue/:id/retry', requirePermission('integrations.manage'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const outcome = await retrySyncQueueItem(id);
+    if (!outcome.found) {
+      res.status(404).json({ error: 'Sync queue item not found.' });
+      return;
+    }
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'integration.sync_retried',
+      targetType: 'sync_queue',
+      targetId: String(id),
+      ipAddress: req.admin!.ipAddress,
+      result: outcome.result.ok ? 'success' : 'failure',
+    });
+    res.json(outcome);
+  } catch (error) {
+    console.error('Retry sync queue failed:', error);
+    res.status(500).json({ error: 'Unable to retry synchronization item.' });
+  }
+});
+
+adminRouter.post('/integrations/credentials/:id/revoke', requirePermission('integrations.manage'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    const [updated] = await db
+      .update(integrationCredentials)
+      .set({ status: 'revoked', revokedAt: new Date() })
+      .where(eq(integrationCredentials.id, id))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Credential metadata record not found.' });
+      return;
+    }
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'integration.credential_revoked',
+      targetType: 'integration_credential',
+      targetId: updated.keyId,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+    });
+    res.json({ credential: updated });
+  } catch (error) {
+    console.error('Revoke credential failed:', error);
+    res.status(500).json({ error: 'Unable to revoke credential.' });
+  }
+});
+
+// Self-test signed inbound provisioning flow (exercises real HMAC signature + nonce + idempotency!)
+adminRouter.post('/integrations/simulate-signed-call', requirePermission('integrations.manage'), async (req: AdminRequest, res) => {
+  try {
+    const testId = `tnt_api_${crypto.randomBytes(4).toString('hex')}`;
+    const payload = {
+      tenantId: String(req.body?.tenantId || testId),
+      organizationName: String(req.body?.organizationName || 'Northwind Mail Demo Org'),
+      primaryDomain: String(req.body?.primaryDomain || 'northwind.example.org'),
+      contactEmail: String(req.body?.contactEmail || 'admin@northwind.example.org'),
+    };
+    const rawBody = JSON.stringify(payload);
+    const path = '/api/v1/platform/tenants';
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const idemKey = String(req.body?.idempotencyKey || `idem_${crypto.randomUUID()}`);
+    const signature = signPlatformRequest(
+      { method: 'POST', path, timestamp, nonce, rawBody },
+      getPlatformSigningSecret(),
+    );
+
+    const localPort = Number(process.env['PORT'] || 3000);
+    const apiRes = await fetch(`http://127.0.0.1:${localPort}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Platform-Key-Id': getPlatformKeyId(),
+        'X-Platform-Timestamp': timestamp,
+        'X-Platform-Nonce': nonce,
+        'X-Platform-Signature': signature,
+        'X-Idempotency-Key': idemKey,
+      },
+      body: rawBody,
+    });
+    const responseBody = await apiRes.json();
+
+    res.json({
+      request: {
+        method: 'POST',
+        path,
+        headers: {
+          'X-Platform-Key-Id': getPlatformKeyId(),
+          'X-Platform-Timestamp': timestamp,
+          'X-Platform-Nonce': nonce,
+          'X-Platform-Signature': signature,
+          'X-Idempotency-Key': idemKey,
+        },
+        body: payload,
+      },
+      responseStatus: apiRes.status,
+      idempotentReplay: apiRes.headers.get('x-idempotent-replay') === 'true',
+      responseBody,
+    });
+  } catch (error) {
+    console.error('Signed request simulation failed:', error);
+    res.status(500).json({ error: 'Unable to execute signed provisioning test.' });
+  }
+});
+
+// 7. Immutable Audit Logs (Read & CSV Export only — never editable)
+adminRouter.get('/audit-logs', requirePermission('audit.read'), async (req: AdminRequest, res) => {
+  try {
+    const search = String(req.query['search'] || '').trim().toLowerCase();
+    const resultFilter = String(req.query['result'] || 'all').trim();
+    const rows = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(250);
+    const filtered = rows.filter((r) => {
+      if (resultFilter !== 'all' && r.result !== resultFilter) return false;
+      if (!search) return true;
+      return (
+        r.action.toLowerCase().includes(search) ||
+        r.adminEmail.toLowerCase().includes(search) ||
+        (r.targetId || '').toLowerCase().includes(search) ||
+        r.targetType.toLowerCase().includes(search)
+      );
+    });
+    res.json({ logs: filtered });
+  } catch (error) {
+    console.error('Load audit logs failed:', error);
+    res.status(500).json({ error: 'Unable to load audit logs.' });
+  }
+});
+
+adminRouter.get('/audit-logs/export', requirePermission('audit.read'), async (req: AdminRequest, res) => {
+  try {
+    const rows = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(1000);
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const header = ['id', 'timestamp', 'admin_email', 'action', 'target_type', 'target_id', 'ip_address', 'result', 'details'].join(',');
+    const lines = rows.map((r) =>
+      [r.id, r.createdAt.toISOString(), r.adminEmail, r.action, r.targetType, r.targetId, r.ipAddress, r.result, JSON.stringify(r.details ?? {})]
+        .map(esc)
+        .join(','),
+    );
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'audit.exported_csv',
+      targetType: 'audit_logs',
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { rows: rows.length },
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="mailcore-audit-logs.csv"');
+    res.send([header, ...lines].join('\n'));
+  } catch (error) {
+    console.error('Audit CSV export failed:', error);
+    res.status(500).json({ error: 'Unable to export audit logs.' });
+  }
+});
+
+// 8. Platform Settings
+adminRouter.get('/settings', requirePermission('settings.read'), async (_req: AdminRequest, res) => {
+  try {
+    const rows = await db.select().from(platformSettings).orderBy(platformSettings.key);
+    const settings = await getAllSettingsMap();
+    res.json({ settings, definitions: rows });
+  } catch (error) {
+    console.error('Load settings failed:', error);
+    res.status(500).json({ error: 'Unable to load platform settings.' });
+  }
+});
+
+adminRouter.put('/settings', requirePermission('settings.write'), async (req: AdminRequest, res) => {
+  try {
+    const payload = req.body as Record<string, unknown>;
+    const allowedKeys = new Set([
+      'client_api_base_url',
+      'session_timeout_minutes',
+      'max_failed_login_attempts',
+      'lockout_minutes',
+      'ip_allowlist_enabled',
+      'ip_allowlist_cidrs',
+      'provisioning_grace_period_hours',
+      'api_timeout_ms',
+      'api_retry_max_attempts',
+      'mfa_required_for_super_admin',
+      'default_free_plan_code',
+    ]);
+
+    const updatedKeys: string[] = [];
+    for (const [key, value] of Object.entries(payload || {})) {
+      if (!allowedKeys.has(key)) continue;
+      await db
+        .update(platformSettings)
+        .set({ value, updatedByAdminId: req.admin!.id, updatedAt: new Date() })
+        .where(eq(platformSettings.key, key));
+      updatedKeys.push(key);
+    }
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'settings.updated',
+      targetType: 'platform_settings',
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { updatedKeys },
+    });
+
+    const settings = await getAllSettingsMap();
+    res.json({ settings, updatedKeys });
+  } catch (error) {
+    console.error('Save settings failed:', error);
+    res.status(500).json({ error: 'Unable to save platform settings.' });
+  }
+});

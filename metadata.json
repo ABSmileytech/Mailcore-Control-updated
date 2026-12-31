@@ -1,0 +1,6 @@
+{
+  "name": "Mailcore Control",
+  "description": "Independent Super Administration platform for managing a multi-tenant webmail SaaS service, tenants, Free plan entitlements, licences, RBAC security, audit logs, and versioned client API integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
