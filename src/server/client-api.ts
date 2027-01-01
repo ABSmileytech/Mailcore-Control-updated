@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { apiRequestLogs, entitlements, syncQueue, tenants } from '../db/schema.ts';
+import {
+  apiRequestLogs,
+  entitlements,
+  subscriptionPlans,
+  syncQueue,
+  tenantSubscriptions,
+  tenants,
+} from '../db/schema.ts';
 import { getSettingValue } from './audit.ts';
 import { getActiveAsymmetricKeyPair, signAsymmetricJwt } from './asymmetric-jwt.ts';
 import { sha256Hex, validateOutboundBaseUrl } from './crypto.ts';
@@ -15,6 +22,8 @@ export interface OutboundApiResult {
   authMode: 'asymmetric_jwt';
   algorithm: string;
   jti: string;
+  autoProvisioned?: boolean;
+  provisionAttempted?: boolean;
   data?: unknown;
   error?: string;
 }
@@ -362,6 +371,194 @@ export async function enqueueSyncEvent(params: {
   return row;
 }
 
+export function isTenantNotFoundResponse(result: Pick<OutboundApiResult, 'statusCode' | 'error' | 'data'>): boolean {
+  if (result.statusCode !== 404) return false;
+  const parts: string[] = [];
+  if (typeof result.error === 'string') parts.push(result.error);
+  if (result.data && typeof result.data === 'object') {
+    const record = result.data as Record<string, unknown>;
+    if (typeof record['error'] === 'string') parts.push(record['error']);
+    if (typeof record['message'] === 'string') parts.push(record['message']);
+  }
+  const combined = parts.join(' ').toLowerCase();
+  if (!combined) return false;
+  return combined.includes('tenant not found') || combined.includes('provision the tenant');
+}
+
+function extractTenantIdFromPath(path: string): string | null {
+  const match = path.match(/^\/api\/v1\/platform\/tenants\/([^/?#]+)\/(subscription|status|usage)(?:[/?#]|$)/);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+export async function provisionTenantOnClient(
+  tenantId: string,
+  options?: {
+    planCode?: string;
+    enqueueOnFailure?: boolean;
+    idempotencyKey?: string;
+  },
+): Promise<OutboundApiResult> {
+  const [tenant] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId)).limit(1);
+  if (!tenant) {
+    return {
+      ok: false,
+      configured: true,
+      queued: false,
+      statusCode: 404,
+      latencyMs: 0,
+      authMode: 'asymmetric_jwt',
+      algorithm: process.env['PLATFORM_JWT_ALGORITHM'] || 'EdDSA',
+      jti: '',
+      error: `Local tenant "${tenantId}" not found for outbound MailHarbor provisioning.`,
+    };
+  }
+
+  let planCode = options?.planCode;
+  if (!planCode) {
+    const [sub] = await db
+      .select()
+      .from(tenantSubscriptions)
+      .where(eq(tenantSubscriptions.tenantId, tenantId))
+      .limit(1);
+    if (sub) {
+      const [plan] = await db
+        .select({ code: subscriptionPlans.code })
+        .from(subscriptionPlans)
+        .where(eq(subscriptionPlans.id, sub.planId))
+        .limit(1);
+      planCode = plan?.code;
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    tenantId: tenant.tenantId,
+    organizationName: tenant.organizationName,
+    primaryDomain: tenant.primaryDomain,
+    contactEmail: tenant.contactEmail,
+    userCount: tenant.userCount,
+    primaryMailboxCount: tenant.primaryMailboxCount,
+    connectedMailboxCount: tenant.connectedMailboxCount,
+    storageUsedMb: tenant.storageUsedMb,
+  };
+  if (planCode) {
+    body['planCode'] = planCode;
+  }
+
+  return callClientPlatformApi({
+    method: 'POST',
+    path: '/api/v1/platform/tenants',
+    body,
+    tenantId: tenant.tenantId,
+    eventType: options?.enqueueOnFailure ? 'tenant.provision' : undefined,
+    enqueueOnFailure: options?.enqueueOnFailure ?? false,
+    idempotencyKey: options?.idempotencyKey || `provision_${tenant.tenantId}`,
+  });
+}
+
+export async function callClientTenantApiWithAutoProvision(options: {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH';
+  path: string;
+  body?: unknown;
+  tenantId: string;
+  planCode?: string;
+  eventType?: string;
+  enqueueOnFailure?: boolean;
+  idempotencyKey?: string;
+}): Promise<OutboundApiResult> {
+  const maxAttempts = await getSettingValue<number>('api_retry_max_attempts', 5);
+  const idemKey = options.idempotencyKey || `idem_${crypto.randomUUID()}`;
+
+  // Never enqueue on the first attempt so a recoverable 404 doesn't create duplicate queue rows
+  const firstResult = await callClientPlatformApi({
+    method: options.method,
+    path: options.path,
+    body: options.body,
+    tenantId: options.tenantId,
+    idempotencyKey: idemKey,
+    enqueueOnFailure: false,
+  });
+
+  if (firstResult.ok) {
+    return firstResult;
+  }
+
+  if (isTenantNotFoundResponse(firstResult)) {
+    const provisionResult = await provisionTenantOnClient(options.tenantId, {
+      planCode: options.planCode,
+      enqueueOnFailure: false,
+    });
+
+    if (provisionResult.ok) {
+      // Use a fresh idempotency key on retry in case upstream cached the initial 404 response
+      const retryResult = await callClientPlatformApi({
+        method: options.method,
+        path: options.path,
+        body: options.body,
+        tenantId: options.tenantId,
+        eventType: options.eventType,
+        enqueueOnFailure: options.enqueueOnFailure,
+      });
+      return {
+        ...retryResult,
+        autoProvisioned: true,
+        provisionAttempted: true,
+      };
+    }
+
+    const combinedError = `Tenant missing on MailHarbor (HTTP 404) and auto-provisioning via POST /api/v1/platform/tenants failed: ${
+      provisionResult.error || `HTTP ${provisionResult.statusCode}`
+    }`;
+
+    let queued = false;
+    if (options.enqueueOnFailure && options.eventType) {
+      await enqueueSyncEvent({
+        eventType: options.eventType,
+        tenantId: options.tenantId,
+        payload: {
+          method: options.method,
+          path: options.path,
+          body: options.body ?? null,
+          idempotencyKey: idemKey,
+        },
+        maxAttempts,
+        lastError: combinedError,
+      });
+      queued = true;
+    }
+
+    return {
+      ...firstResult,
+      queued,
+      provisionAttempted: true,
+      autoProvisioned: false,
+      error: combinedError,
+    };
+  }
+
+  if (options.enqueueOnFailure && options.eventType) {
+    await enqueueSyncEvent({
+      eventType: options.eventType,
+      tenantId: options.tenantId,
+      payload: {
+        method: options.method,
+        path: options.path,
+        body: options.body ?? null,
+        idempotencyKey: idemKey,
+      },
+      maxAttempts,
+      lastError: firstResult.error || 'Sync failed',
+    });
+    return { ...firstResult, queued: true };
+  }
+
+  return firstResult;
+}
+
 export async function retrySyncQueueItem(queueId: number) {
   const [item] = await db.select().from(syncQueue).where(eq(syncQueue.id, queueId));
   if (!item) return { found: false as const };
@@ -381,15 +578,26 @@ export async function retrySyncQueueItem(queueId: number) {
 
   const retryPath = payload.path || '/api/v1/platform/health';
   const retryMethod = payload.method || (/\/health\/?$/.test(retryPath) ? 'GET' : 'POST');
+  const tenantIdForRetry = item.tenantId ?? extractTenantIdFromPath(retryPath);
+  const isTenantScopedRetry = Boolean(tenantIdForRetry && extractTenantIdFromPath(retryPath));
 
-  const result = await callClientPlatformApi({
-    method: retryMethod,
-    path: retryPath,
-    body: retryMethod === 'GET' ? undefined : (payload.body ?? undefined),
-    tenantId: item.tenantId ?? undefined,
-    idempotencyKey: payload.idempotencyKey,
-    enqueueOnFailure: false,
-  });
+  const result = isTenantScopedRetry && tenantIdForRetry
+    ? await callClientTenantApiWithAutoProvision({
+        method: retryMethod,
+        path: retryPath,
+        body: retryMethod === 'GET' ? undefined : (payload.body ?? undefined),
+        tenantId: tenantIdForRetry,
+        idempotencyKey: payload.idempotencyKey,
+        enqueueOnFailure: false,
+      })
+    : await callClientPlatformApi({
+        method: retryMethod,
+        path: retryPath,
+        body: retryMethod === 'GET' ? undefined : (payload.body ?? undefined),
+        tenantId: item.tenantId ?? undefined,
+        idempotencyKey: payload.idempotencyKey,
+        enqueueOnFailure: false,
+      });
 
   if (result.ok) {
     await db

@@ -23,6 +23,7 @@ import {
   signAsymmetricJwt,
   verifyAsymmetricJwt,
 } from '../src/server/asymmetric-jwt.ts';
+import { isTenantNotFoundResponse } from '../src/server/client-api.ts';
 
 describe('Administrator Authentication & Cryptography', () => {
   it('hashes passwords with unique per-user salt via scrypt and verifies accurately', async () => {
@@ -263,6 +264,52 @@ describe('MailHarbor Asymmetric JWT Authentication (EdDSA / RS256 / ES256)', () 
         allowedAlgorithms: ['ES256'],
       }).valid,
       true,
+    );
+  });
+});
+
+describe('Outbound MailHarbor 404 Tenant Auto-Provision Detection', () => {
+  it('detects MailHarbor missing-tenant 404 responses and ignores unrelated errors', () => {
+    assert.equal(
+      isTenantNotFoundResponse({
+        statusCode: 404,
+        error:
+          'MailHarbor API returned HTTP 404: Tenant not found for this tenantId. Provision the tenant first via POST /api/v1/platform/tenants or link its externalTenantId.',
+        data: null,
+      }),
+      true,
+    );
+    assert.equal(
+      isTenantNotFoundResponse({
+        statusCode: 404,
+        error: 'MailHarbor API returned HTTP 404',
+        data: { error: 'Tenant not found.' },
+      }),
+      true,
+    );
+    assert.equal(
+      isTenantNotFoundResponse({
+        statusCode: 404,
+        error: 'MailHarbor API returned HTTP 404: Route not found.',
+        data: { error: 'Route not found.' },
+      }),
+      false,
+    );
+    assert.equal(
+      isTenantNotFoundResponse({
+        statusCode: 500,
+        error: 'Tenant not found.',
+        data: null,
+      }),
+      false,
+    );
+    assert.equal(
+      isTenantNotFoundResponse({
+        statusCode: 200,
+        error: undefined,
+        data: { ok: true },
+      }),
+      false,
     );
   });
 });

@@ -197,11 +197,14 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     try {
       const res = await apiRequest<{
         tenant: TenantRow;
-        result: { ok: boolean; error?: string };
-        entitlementSync?: { ok: boolean; queued: boolean; error?: string } | null;
+        result: { ok: boolean; autoProvisioned?: boolean; error?: string };
+        entitlementSync?: { ok: boolean; queued: boolean; autoProvisioned?: boolean; error?: string } | null;
       }>(`/api/admin/tenants/${encodeURIComponent(tenantId)}/sync`, { method: 'POST' });
 
       const parts: string[] = [];
+      if (res.result.autoProvisioned || res.entitlementSync?.autoProvisioned) {
+        parts.push('Tenant auto-provisioned on MailHarbor.');
+      }
       if (res.result.ok) {
         parts.push('Tenant details & usage refreshed from client API.');
       } else {

@@ -27,7 +27,14 @@ import {
   requirePermission,
   type AdminRequest,
 } from './auth-middleware.ts';
-import { callClientPlatformApi, normalizeClientBaseUrl, retrySyncQueueItem } from './client-api.ts';
+import {
+  callClientPlatformApi,
+  callClientTenantApiWithAutoProvision,
+  enqueueSyncEvent,
+  normalizeClientBaseUrl,
+  provisionTenantOnClient,
+  retrySyncQueueItem,
+} from './client-api.ts';
 import {
   generateLicenceKey,
   getPlatformKeyId,
@@ -70,6 +77,33 @@ function describeAdminError(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function buildSubscriptionPushBody(params: {
+  tenantId: string;
+  subscription?: typeof tenantSubscriptions.$inferSelect | null;
+  licence?: typeof licences.$inferSelect | null;
+  entitlement: typeof entitlements.$inferSelect;
+  entitlementToken: string;
+}) {
+  return {
+    tenantId: params.tenantId,
+    planCode: params.entitlement.planCode,
+    status: params.entitlement.status,
+    licenceKey: params.licence?.licenceKey ?? params.entitlement.licenceKey,
+    licence: params.licence ?? null,
+    subscription: params.subscription ?? null,
+    limits: {
+      maxUsers: params.entitlement.maxUsers,
+      maxPrimaryMailboxes: params.entitlement.maxPrimaryMailboxes,
+      maxConnectedAccounts: params.entitlement.maxConnectedAccounts,
+      maxTotalMailboxes: params.entitlement.maxTotalMailboxes,
+      storageLimitMb: params.entitlement.storageLimitMb,
+    },
+    features: params.entitlement.features,
+    entitlement: params.entitlement,
+    entitlementToken: params.entitlementToken,
+  };
+}
+
 async function pushTenantEntitlementToClient(params: {
   tenantId: string;
   subscription?: typeof tenantSubscriptions.$inferSelect | null;
@@ -78,7 +112,7 @@ async function pushTenantEntitlementToClient(params: {
   eventType: string;
   enqueueOnFailure?: boolean;
 }) {
-  let entitlementToken: string | undefined;
+  let entitlementToken: string;
   try {
     entitlementToken = signEntitlementAsymmetricToken(params.entitlement).token;
   } catch (err) {
@@ -94,30 +128,20 @@ async function pushTenantEntitlementToClient(params: {
       error: err instanceof Error ? err.message : 'Unable to sign entitlement JWT token.',
     };
   }
-  const clientSync = await callClientPlatformApi({
+  const clientSync = await callClientTenantApiWithAutoProvision({
     method: 'PUT',
     path: `/api/v1/platform/tenants/${encodeURIComponent(params.tenantId)}/subscription`,
     tenantId: params.tenantId,
+    planCode: params.entitlement.planCode,
     eventType: params.eventType,
     enqueueOnFailure: params.enqueueOnFailure ?? true,
-    body: {
+    body: buildSubscriptionPushBody({
       tenantId: params.tenantId,
-      planCode: params.entitlement.planCode,
-      status: params.entitlement.status,
-      licenceKey: params.licence?.licenceKey ?? params.entitlement.licenceKey,
-      licence: params.licence ?? null,
-      subscription: params.subscription ?? null,
-      limits: {
-        maxUsers: params.entitlement.maxUsers,
-        maxPrimaryMailboxes: params.entitlement.maxPrimaryMailboxes,
-        maxConnectedAccounts: params.entitlement.maxConnectedAccounts,
-        maxTotalMailboxes: params.entitlement.maxTotalMailboxes,
-        storageLimitMb: params.entitlement.storageLimitMb,
-      },
-      features: params.entitlement.features,
+      subscription: params.subscription,
+      licence: params.licence,
       entitlement: params.entitlement,
       entitlementToken,
-    },
+    }),
   });
 
   if (clientSync.ok) {
@@ -356,30 +380,83 @@ adminRouter.post('/tenants', requirePermission('tenants.write'), async (req: Adm
       details: { organizationName: result.tenant.organizationName, planCode: result.entitlement?.planCode },
     });
 
-    // Attempt outbound signed entitlement & licence sync (queued automatically if client API offline)
-    const syncResult = result.entitlement
-      ? await pushTenantEntitlementToClient({
-          tenantId,
-          subscription: result.subscription,
-          licence: result.licence,
-          entitlement: result.entitlement,
-          eventType: 'entitlement.issued',
-          enqueueOnFailure: true,
-        })
-      : await callClientPlatformApi({
-          method: 'PUT',
-          path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/subscription`,
-          tenantId,
-          eventType: 'entitlement.issued',
-          enqueueOnFailure: true,
-          body: {
+    // Provision the tenant on MailHarbor first via POST /api/v1/platform/tenants before pushing subscription/limits
+    const provisionResult = await provisionTenantOnClient(tenantId, {
+      planCode: result.entitlement?.planCode,
+      enqueueOnFailure: false,
+    });
+
+    let syncResult;
+    if (provisionResult.ok) {
+      syncResult = result.entitlement
+        ? await pushTenantEntitlementToClient({
             tenantId,
             subscription: result.subscription,
             licence: result.licence,
-            licenceKey: result.licence?.licenceKey ?? null,
-            entitlement: null,
-          },
-        });
+            entitlement: result.entitlement,
+            eventType: 'entitlement.issued',
+            enqueueOnFailure: true,
+          })
+        : await callClientTenantApiWithAutoProvision({
+            method: 'PUT',
+            path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/subscription`,
+            tenantId,
+            eventType: 'entitlement.issued',
+            enqueueOnFailure: true,
+            body: {
+              tenantId,
+              subscription: result.subscription,
+              licence: result.licence,
+              licenceKey: result.licence?.licenceKey ?? null,
+              entitlement: null,
+            },
+          });
+      if (syncResult.ok) {
+        syncResult = { ...syncResult, autoProvisioned: true };
+      }
+    } else {
+      const maxAttempts = await getSettingValue<number>('api_retry_max_attempts', 5);
+      const subPath = `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/subscription`;
+      let queuedBody: Record<string, unknown> = {
+        tenantId,
+        subscription: result.subscription,
+        licence: result.licence,
+        licenceKey: result.licence?.licenceKey ?? null,
+        entitlement: result.entitlement ?? null,
+      };
+      if (result.entitlement) {
+        try {
+          const entitlementToken = signEntitlementAsymmetricToken(result.entitlement).token;
+          queuedBody = buildSubscriptionPushBody({
+            tenantId,
+            subscription: result.subscription,
+            licence: result.licence,
+            entitlement: result.entitlement,
+            entitlementToken,
+          });
+        } catch {
+          // keep unsigned body if signing key is missing; retry will re-attempt
+        }
+      }
+      await enqueueSyncEvent({
+        eventType: 'entitlement.issued',
+        tenantId,
+        payload: {
+          method: 'PUT',
+          path: subPath,
+          body: queuedBody,
+          idempotencyKey: `idem_${crypto.randomUUID()}`,
+        },
+        maxAttempts,
+        lastError: provisionResult.error || 'Initial MailHarbor tenant provisioning failed',
+      });
+      syncResult = {
+        ...provisionResult,
+        queued: true,
+        provisionAttempted: true,
+        autoProvisioned: false,
+      };
+    }
 
     res.status(201).json({ ...result, clientSync: syncResult });
   } catch (error) {
@@ -469,7 +546,7 @@ adminRouter.post('/tenants/:tenantId/suspend', requirePermission('tenants.suspen
       .set({ status: 'suspended', updatedAt: new Date() })
       .where(eq(tenantSubscriptions.tenantId, tenantId));
 
-    const clientSync = await callClientPlatformApi({
+    const clientSync = await callClientTenantApiWithAutoProvision({
       method: 'PATCH',
       path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/status`,
       tenantId,
@@ -486,7 +563,12 @@ adminRouter.post('/tenants/:tenantId/suspend', requirePermission('tenants.suspen
       targetId: tenantId,
       ipAddress: req.admin!.ipAddress,
       result: 'success',
-      details: { reason: parsed.data.reason.trim(), clientSynced: clientSync.ok, queued: clientSync.queued },
+      details: {
+        reason: parsed.data.reason.trim(),
+        clientSynced: clientSync.ok,
+        queued: clientSync.queued,
+        autoProvisioned: Boolean(clientSync.autoProvisioned),
+      },
     });
 
     res.json({ tenant: updated, clientSync });
@@ -521,7 +603,7 @@ adminRouter.post('/tenants/:tenantId/reactivate', requirePermission('tenants.sus
       .set({ status: 'active', updatedAt: new Date() })
       .where(eq(tenantSubscriptions.tenantId, tenantId));
 
-    const clientSync = await callClientPlatformApi({
+    const clientSync = await callClientTenantApiWithAutoProvision({
       method: 'PATCH',
       path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/status`,
       tenantId,
@@ -538,7 +620,11 @@ adminRouter.post('/tenants/:tenantId/reactivate', requirePermission('tenants.sus
       targetId: tenantId,
       ipAddress: req.admin!.ipAddress,
       result: 'success',
-      details: { clientSynced: clientSync.ok, queued: clientSync.queued },
+      details: {
+        clientSynced: clientSync.ok,
+        queued: clientSync.queued,
+        autoProvisioned: Boolean(clientSync.autoProvisioned),
+      },
     });
 
     res.json({ tenant: updated, clientSync });
@@ -557,7 +643,7 @@ adminRouter.post('/tenants/:tenantId/sync', requirePermission('integrations.mana
       return;
     }
 
-    const result = await callClientPlatformApi({
+    const result = await callClientTenantApiWithAutoProvision({
       method: 'GET',
       path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/usage`,
       tenantId,
@@ -666,6 +752,7 @@ adminRouter.post('/tenants/:tenantId/sync', requirePermission('integrations.mana
         usageOk: result.ok,
         entitlementOk: entitlementSync?.ok ?? false,
         entitlementQueued: entitlementSync?.queued ?? false,
+        autoProvisioned: Boolean(result.autoProvisioned || entitlementSync?.autoProvisioned),
       },
     });
 
