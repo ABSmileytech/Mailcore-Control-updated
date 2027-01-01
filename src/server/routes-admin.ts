@@ -2,7 +2,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { desc, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../db/index.ts';
+import { classifyDbError, db } from '../db/index.ts';
 import {
   adminPermissions,
   adminRolePermissions,
@@ -52,6 +52,24 @@ import {
 
 export const adminRouter = Router();
 
+function describeAdminError(error: unknown, fallback: string): string {
+  const dbMsg = classifyDbError(error);
+  if (dbMsg) return dbMsg;
+  if (error instanceof Error) {
+    const msg = error.message;
+    if (
+      msg.includes('PLATFORM_ADMIN_PRIVATE_KEY_PEM') ||
+      msg.includes('ENTITLEMENT_SIGNING_SECRET') ||
+      msg.includes('PLATFORM_API_SIGNING_SECRET') ||
+      msg.includes('MFA_ENCRYPTION_KEY') ||
+      msg.includes('No active subscription plan')
+    ) {
+      return msg;
+    }
+  }
+  return fallback;
+}
+
 async function pushTenantEntitlementToClient(params: {
   tenantId: string;
   subscription?: typeof tenantSubscriptions.$inferSelect | null;
@@ -60,7 +78,22 @@ async function pushTenantEntitlementToClient(params: {
   eventType: string;
   enqueueOnFailure?: boolean;
 }) {
-  const entitlementToken = signEntitlementAsymmetricToken(params.entitlement).token;
+  let entitlementToken: string | undefined;
+  try {
+    entitlementToken = signEntitlementAsymmetricToken(params.entitlement).token;
+  } catch (err) {
+    return {
+      ok: false,
+      configured: Boolean(process.env['CLIENT_API_BASE_URL']),
+      queued: false,
+      statusCode: 0,
+      latencyMs: 0,
+      authMode: 'asymmetric_jwt' as const,
+      algorithm: process.env['PLATFORM_JWT_ALGORITHM'] || 'EdDSA',
+      jti: '',
+      error: err instanceof Error ? err.message : 'Unable to sign entitlement JWT token.',
+    };
+  }
   const clientSync = await callClientPlatformApi({
     method: 'PUT',
     path: `/api/v1/platform/tenants/${encodeURIComponent(params.tenantId)}/subscription`,
@@ -351,7 +384,7 @@ adminRouter.post('/tenants', requirePermission('tenants.write'), async (req: Adm
     res.status(201).json({ ...result, clientSync: syncResult });
   } catch (error) {
     console.error('Admin tenant create failed:', error);
-    res.status(500).json({ error: 'Unable to provision tenant.' });
+    res.status(500).json({ error: describeAdminError(error, 'Unable to provision tenant.') });
   }
 });
 
@@ -639,7 +672,7 @@ adminRouter.post('/tenants/:tenantId/sync', requirePermission('integrations.mana
     res.json({ tenant: refreshedTenant ?? existing, result, entitlementSync });
   } catch (error) {
     console.error('Tenant sync failed:', error);
-    res.status(500).json({ error: 'Unable to synchronize tenant details.' });
+    res.status(500).json({ error: describeAdminError(error, 'Unable to synchronize tenant details.') });
   }
 });
 
@@ -1733,25 +1766,37 @@ adminRouter.get('/integrations/overview', requirePermission('integrations.read')
       process.env['CLIENT_API_BASE_URL'] || '',
     );
     const lastSuccess = logs.find((l) => l.statusCode >= 200 && l.statusCode < 300)?.createdAt ?? null;
+    let jwtConfig: ReturnType<typeof getPublicJwtMetadata> | null = null;
+    let jwtConfigError: string | null = null;
+    try {
+      jwtConfig = getPublicJwtMetadata();
+    } catch (err) {
+      jwtConfigError = err instanceof Error ? err.message : 'Unable to load asymmetric JWT configuration.';
+    }
     res.json({
       clientApiConfigured: Boolean(clientBaseUrl && clientBaseUrl.trim().length > 0),
       clientApiBaseUrl: clientBaseUrl || null,
       lastSuccessfulSync: lastSuccess,
       inboundKeyId: getPlatformKeyId(),
-      jwtConfig: getPublicJwtMetadata(),
+      jwtConfig,
+      jwtConfigError,
       credentials,
       logs,
       syncQueue: queue,
     });
   } catch (error) {
     console.error('Integration overview failed:', error);
-    res.status(500).json({ error: 'Unable to load integration monitoring.' });
+    res.status(500).json({ error: describeAdminError(error, 'Unable to load integration monitoring.') });
   }
 });
 
 // Public Key & JWT metadata for pasting into MailHarbor's PLATFORM_ADMIN_PUBLIC_KEY_PEM (NEVER exposes private key!)
 adminRouter.get('/integrations/jwt-config', requirePermission('integrations.read'), (_req: AdminRequest, res) => {
-  res.json(getPublicJwtMetadata());
+  try {
+    res.json(getPublicJwtMetadata());
+  } catch (error) {
+    res.status(500).json({ error: describeAdminError(error, 'Unable to load JWT configuration.') });
+  }
 });
 
 // Live self-test of asymmetric JWT signing & verification matching MailHarbor's contract
@@ -1806,7 +1851,7 @@ adminRouter.post('/integrations/probe', requirePermission('integrations.manage')
     res.json({ result });
   } catch (error) {
     console.error('Probe failed:', error);
-    res.status(500).json({ error: 'Unable to probe client API.' });
+    res.status(500).json({ error: describeAdminError(error, 'Unable to probe client API.') });
   }
 });
 

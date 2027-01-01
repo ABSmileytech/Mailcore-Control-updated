@@ -15,7 +15,14 @@ let cachedKeyPair: ActiveKeyPair | null = null;
 
 function normalizePem(raw: string | undefined): string {
   if (!raw) return '';
-  return raw.trim().replace(/\\n/g, '\n');
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
 }
 
 function resolveAlgorithm(): AsymmetricAlgorithm {
@@ -46,7 +53,15 @@ export function getActiveAsymmetricKeyPair(): ActiveKeyPair {
   }
 
   if (envPrivate) {
-    const privateKeyObj = crypto.createPrivateKey(envPrivate);
+    let privateKeyObj: crypto.KeyObject;
+    try {
+      privateKeyObj = crypto.createPrivateKey(envPrivate);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'invalid key format';
+      throw new Error(
+        `Invalid PLATFORM_ADMIN_PRIVATE_KEY_PEM (${msg}). Use a PKCS#8 PEM private key with -----BEGIN PRIVATE KEY----- headers and \\n line breaks.`,
+      );
+    }
     const derivedPublicPem = envPublic
       ? envPublic
       : crypto

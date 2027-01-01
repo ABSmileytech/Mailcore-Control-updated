@@ -20,8 +20,11 @@ export interface OutboundApiResult {
 }
 
 export function normalizeClientBaseUrl(raw: string): string {
-  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  let trimmed = (raw || '').trim().replace(/^["']|["']$/g, '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
+  if (!/^https?:\/\//i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
   try {
     const parsed = new URL(trimmed);
     const cleanedPath = parsed.pathname
@@ -54,19 +57,50 @@ export async function callClientPlatformApi(options: {
   const rawBody = options.body !== undefined ? JSON.stringify(options.body) : '';
   const bodyHash = sha256Hex(rawBody);
   const idemKey = options.idempotencyKey || `idem_${crypto.randomUUID()}`;
-  const kp = getActiveAsymmetricKeyPair();
   const initialPath = options.path.startsWith('/') ? options.path : `/${options.path}`;
 
-  // Sign every outbound MailHarbor request with an asymmetric JWT (EdDSA / RS256 / ES256)
-  let signedJwt = signAsymmetricJwt(
-    {
-      method: options.method,
-      path: initialPath,
-      bodyHash,
-      tenantId: options.tenantId ?? undefined,
-    },
-    { ttlSeconds: 120 },
-  );
+  let kp: ReturnType<typeof getActiveAsymmetricKeyPair>;
+  let signedJwt: ReturnType<typeof signAsymmetricJwt>;
+  try {
+    kp = getActiveAsymmetricKeyPair();
+    // Sign every outbound MailHarbor request with an asymmetric JWT (EdDSA / RS256 / ES256)
+    signedJwt = signAsymmetricJwt(
+      {
+        method: options.method,
+        path: initialPath,
+        bodyHash,
+        tenantId: options.tenantId ?? undefined,
+      },
+      { ttlSeconds: 120 },
+    );
+  } catch (err) {
+    const errorMsg = err instanceof Error ? err.message : 'Outbound JWT signing key is missing or invalid.';
+    if (options.enqueueOnFailure && options.eventType) {
+      await enqueueSyncEvent({
+        eventType: options.eventType,
+        tenantId: options.tenantId,
+        payload: {
+          method: options.method,
+          path: initialPath,
+          body: options.body ?? null,
+          idempotencyKey: idemKey,
+        },
+        maxAttempts,
+        lastError: errorMsg,
+      });
+    }
+    return {
+      ok: false,
+      configured: Boolean(baseUrl),
+      queued: Boolean(options.enqueueOnFailure && options.eventType),
+      statusCode: 0,
+      latencyMs: 0,
+      authMode: 'asymmetric_jwt',
+      algorithm: process.env['PLATFORM_JWT_ALGORITHM'] || 'EdDSA',
+      jti: '',
+      error: errorMsg,
+    };
+  }
 
   // If MailHarbor base URL is not yet configured, keep Super Admin fully operational and queue mutations
   if (!baseUrl) {

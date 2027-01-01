@@ -56,7 +56,8 @@ interface OverviewPayload {
   clientApiBaseUrl: string | null;
   lastSuccessfulSync: string | null;
   inboundKeyId: string;
-  jwtConfig?: JwtConfig;
+  jwtConfig?: JwtConfig | null;
+  jwtConfigError?: string | null;
   credentials: CredentialRow[];
   logs: ApiLogRow[];
   syncQueue: QueueRow[];
@@ -331,6 +332,9 @@ export function IntegrationsPage({ currentAdmin }: { currentAdmin: AdminUser }) 
           </div>
 
           {/* MailHarbor Public Key & Asymmetric JWT Pairing Card */}
+          {data?.jwtConfigError && (
+            <ErrorBanner message={data.jwtConfigError} />
+          )}
           {data?.jwtConfig && (
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">

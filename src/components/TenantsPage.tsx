@@ -112,7 +112,7 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     setCreating(true);
     setError(null);
     try {
-      const res = await apiRequest<{ tenant: TenantRow; clientSync?: { ok: boolean; queued: boolean } }>('/api/admin/tenants', {
+      const res = await apiRequest<{ tenant: TenantRow; clientSync?: { ok: boolean; queued: boolean; error?: string } }>('/api/admin/tenants', {
         method: 'POST',
         body: JSON.stringify({
           tenantId: form.tenantId.trim() || undefined,
@@ -124,7 +124,13 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
       });
       setNotice(
         `Tenant ${res.tenant.tenantId} provisioned with active licence & signed entitlement.${
-          res.clientSync?.queued ? ' Outbound client sync queued until client API is configured.' : ''
+          res.clientSync?.ok
+            ? ' Synced live to MailHarbor.'
+            : res.clientSync?.queued
+              ? ` Outbound client sync queued (${res.clientSync.error || 'client API unavailable'}).`
+              : res.clientSync?.error
+                ? ` Sync pending: ${res.clientSync.error}`
+                : ''
         }`,
       );
       setShowCreate(false);
