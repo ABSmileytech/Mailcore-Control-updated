@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Plus, RefreshCw, Search, X } from 'lucide-react';
+import { Link2, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { AdminUser, LicenceRow, SubscriptionPlan, TenantRow } from '../types/admin.ts';
 import {
@@ -69,6 +69,20 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
   const [actionBusy, setActionBusy] = useState(false);
   const [syncingTenantId, setSyncingTenantId] = useState<string | null>(null);
   const [syncingLicenceId, setSyncingLicenceId] = useState<number | null>(null);
+  const [syncingFromMailharbor, setSyncingFromMailharbor] = useState(false);
+  const [showLinkModal, setShowLinkModal] = useState(false);
+  const [linking, setLinking] = useState(false);
+  const [linkForm, setLinkForm] = useState({
+    tenantId: '',
+    organizationName: '',
+    primaryDomain: '',
+    contactEmail: '',
+    planCode: 'free',
+  });
+  const [showClearModal, setShowClearModal] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<TenantRow | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   async function loadTenants(query = search, filter = statusFilter) {
     setLoading(true);
@@ -263,6 +277,129 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     }
   }
 
+  async function handleSyncFromMailharbor() {
+    setSyncingFromMailharbor(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        listEndpointSupported: boolean;
+        total?: number;
+        createdCount?: number;
+        updatedCount?: number;
+        linkedCount?: number;
+        error?: string;
+      }>('/api/admin/tenants/sync-from-mailharbor', { method: 'POST' });
+
+      if (!res.ok) {
+        if (!res.listEndpointSupported) {
+          setShowLinkModal(true);
+          setNotice(
+            res.error ||
+              'MailHarbor does not expose a tenant list endpoint yet. Enter its Canonical Tenant ID below to import and link it directly.',
+          );
+        } else {
+          setError(res.error || 'Unable to sync tenants from MailHarbor.');
+        }
+        return;
+      }
+
+      setNotice(
+        `Synced ${res.total ?? 0} tenant(s) from MailHarbor (${res.createdCount ?? 0} imported, ${
+          res.updatedCount ?? 0
+        } updated, ${res.linkedCount ?? 0} licence(s) pushed back live).`,
+      );
+      await loadTenants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to sync tenants from MailHarbor.');
+    } finally {
+      setSyncingFromMailharbor(false);
+    }
+  }
+
+  async function handleLinkMailharborTenant(e: FormEvent) {
+    e.preventDefault();
+    setLinking(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        created: boolean;
+        tenant: TenantRow;
+        licence?: LicenceRow | null;
+        clientSync?: { ok: boolean; queued: boolean; error?: string } | null;
+      }>('/api/admin/tenants/link-mailharbor', {
+        method: 'POST',
+        body: JSON.stringify({
+          tenantId: linkForm.tenantId.trim(),
+          organizationName: linkForm.organizationName.trim() || undefined,
+          primaryDomain: linkForm.primaryDomain.trim() || undefined,
+          contactEmail: linkForm.contactEmail.trim() || undefined,
+          planCode: linkForm.planCode,
+        }),
+      });
+      const licenceNote = res.licence?.licenceKey ? ` Licence ${res.licence.licenceKey} assigned.` : '';
+      const pushNote = res.clientSync?.ok
+        ? ' Synced live back to MailHarbor.'
+        : res.clientSync?.queued
+          ? ` Outbound link queued (${res.clientSync.error || 'will retry automatically'}).`
+          : '';
+      setNotice(
+        `Tenant ${res.tenant.tenantId} ${res.created ? 'imported' : 're-linked'} from MailHarbor.${licenceNote}${pushNote}`,
+      );
+      setShowLinkModal(false);
+      setLinkForm({ tenantId: '', organizationName: '', primaryDomain: '', contactEmail: '', planCode: 'free' });
+      await loadTenants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to link MailHarbor tenant.');
+    } finally {
+      setLinking(false);
+    }
+  }
+
+  async function handleClearAllTenants() {
+    setClearing(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ deletedCount: number; clearedSyncQueue: number }>('/api/admin/tenants/clear', {
+        method: 'POST',
+      });
+      setNotice(
+        `Cleared ${res.deletedCount} tenant(s) and ${res.clearedSyncQueue} queued sync item(s) from Mailcore Control's local registry. MailHarbor data was not touched.`,
+      );
+      setShowClearModal(false);
+      setSelectedId(null);
+      setDetail(null);
+      await loadTenants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to clear local tenants.');
+    } finally {
+      setClearing(false);
+    }
+  }
+
+  async function handleDeleteTenant() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/tenants/${encodeURIComponent(deleteTarget.tenantId)}`, {
+        method: 'DELETE',
+      });
+      setNotice(`Removed ${deleteTarget.tenantId} from Mailcore Control's local registry.`);
+      if (selectedId === deleteTarget.tenantId) {
+        setSelectedId(null);
+        setDetail(null);
+      }
+      setDeleteTarget(null);
+      await loadTenants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove tenant.');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -273,14 +410,46 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
           </p>
         </div>
         {canWrite && (
-          <button
-            type="button"
-            onClick={() => setShowCreate(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            Provision Tenant
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={syncingFromMailharbor}
+              onClick={handleSyncFromMailharbor}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${syncingFromMailharbor ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {syncingFromMailharbor ? 'Syncing…' : 'Sync from MailHarbor'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowLinkModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Link Tenant ID
+            </button>
+            {tenants.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowClearModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                Clear Tenants
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowCreate(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              Provision Tenant
+            </button>
+          </div>
         )}
       </div>
 
@@ -336,13 +505,32 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
               New customer registrations on the client webmail backend automatically provision records here via the signed `/api/v1/platform/tenants` API.
             </p>
             {canWrite && (
-              <button
-                type="button"
-                onClick={() => setShowCreate(true)}
-                className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
-              >
-                Provision First Tenant
-              </button>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={syncingFromMailharbor}
+                  onClick={handleSyncFromMailharbor}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingFromMailharbor ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  Sync from MailHarbor
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowLinkModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+                >
+                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  Link MailHarbor Tenant
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCreate(true)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Provision New Tenant
+                </button>
+              </div>
             )}
           </div>
         ) : (
@@ -588,6 +776,16 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                         {syncingTenantId === detail.tenant.tenantId ? 'Syncing…' : 'Sync Details'}
                       </button>
                     )}
+                    {canWrite && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(detail.tenant)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        Remove
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -726,6 +924,125 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
           </div>
         )}
       </ConfirmModal>
+      {/* Link Existing MailHarbor Tenant Modal */}
+      {showLinkModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[1px]">
+          <form
+            onSubmit={handleLinkMailharborTenant}
+            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-start justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Link Existing MailHarbor Tenant</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Fetches the tenant from MailHarbor by its Canonical Tenant ID, registers it in Mailcore Control, assigns a licence key, and pushes the signed entitlement back to MailHarbor.
+                </p>
+              </div>
+              <button type="button" onClick={() => setShowLinkModal(false)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  MailHarbor Canonical Tenant ID
+                </label>
+                <input
+                  required
+                  value={linkForm.tenantId}
+                  onChange={(e) => setLinkForm({ ...linkForm, tenantId: e.target.value })}
+                  placeholder="32251cab-d89a-49fc-9093-a596c99d460b"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Organization name (optional fallback)
+                </label>
+                <input
+                  value={linkForm.organizationName}
+                  onChange={(e) => setLinkForm({ ...linkForm, organizationName: e.target.value })}
+                  placeholder="Auto-filled from MailHarbor if returned"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Primary domain (optional)</label>
+                <input
+                  value={linkForm.primaryDomain}
+                  onChange={(e) => setLinkForm({ ...linkForm, primaryDomain: e.target.value })}
+                  placeholder="Auto-filled if returned"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Contact email (optional)</label>
+                <input
+                  type="email"
+                  value={linkForm.contactEmail}
+                  onChange={(e) => setLinkForm({ ...linkForm, contactEmail: e.target.value })}
+                  placeholder="Auto-filled if returned"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">Assigned plan</label>
+                <select
+                  value={linkForm.planCode}
+                  onChange={(e) => setLinkForm({ ...linkForm, planCode: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                >
+                  {plans.map((p) => (
+                    <option key={p.code} value={p.code}>
+                      {p.name} ({p.code === 'enterprise' ? 'Unlimited / custom' : `${p.maxTotalMailboxes} mailboxes max`})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowLinkModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={linking}
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                {linking ? 'Linking…' : 'Import & Link Tenant'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Confirmation Modal for Clear All Local Tenants */}
+      <ConfirmModal
+        open={showClearModal}
+        title="Clear all tenants from Mailcore Control?"
+        description="This removes all tenant records, local subscriptions, licences, entitlements, and pending tenant sync items from Mailcore Control only. Customer accounts and emails in MailHarbor are never deleted."
+        confirmLabel="Clear Local Registry"
+        destructive
+        busy={clearing}
+        onCancel={() => setShowClearModal(false)}
+        onConfirm={handleClearAllTenants}
+      />
+
+      {/* Confirmation Modal for Single Tenant Delete */}
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Remove ${deleteTarget?.organizationName || ''}?`}
+        description="This removes this tenant record and its local subscription, licence, and queued sync items from Mailcore Control only. It does not delete anything inside MailHarbor."
+        confirmLabel="Remove from Mailcore"
+        destructive
+        busy={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={handleDeleteTenant}
+      />
     </div>
   );
 }

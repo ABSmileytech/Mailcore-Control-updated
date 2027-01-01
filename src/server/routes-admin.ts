@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
-import { desc, eq, isNull, sql } from 'drizzle-orm';
+import { desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { classifyDbError, db } from '../db/index.ts';
 import {
@@ -462,6 +462,491 @@ adminRouter.post('/tenants', requirePermission('tenants.write'), async (req: Adm
   } catch (error) {
     console.error('Admin tenant create failed:', error);
     res.status(500).json({ error: describeAdminError(error, 'Unable to provision tenant.') });
+  }
+});
+
+interface RemoteMailharborTenantInput {
+  tenantId: string;
+  organizationName: string;
+  primaryDomain: string;
+  contactEmail: string;
+  status: 'active' | 'suspended' | 'grace_period';
+  planCode?: string;
+  userCount?: number;
+  primaryMailboxCount?: number;
+  connectedMailboxCount?: number;
+  storageUsedMb?: number;
+}
+
+function normalizeRemoteTenantRecord(
+  raw: Record<string, unknown>,
+  fallbackTenantId?: string,
+  fallbacks?: {
+    organizationName?: string;
+    primaryDomain?: string;
+    contactEmail?: string;
+    planCode?: string;
+  },
+): RemoteMailharborTenantInput | null {
+  const nestedTenant =
+    raw['tenant'] && typeof raw['tenant'] === 'object' ? (raw['tenant'] as Record<string, unknown>) : raw;
+  const nestedUsage =
+    raw['usage'] && typeof raw['usage'] === 'object' ? (raw['usage'] as Record<string, unknown>) : nestedTenant;
+  const nestedSub =
+    raw['subscription'] && typeof raw['subscription'] === 'object'
+      ? (raw['subscription'] as Record<string, unknown>)
+      : null;
+
+  const pickStr = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim().length > 0) return v.trim();
+    }
+    return '';
+  };
+
+  const pickNum = (...vals: unknown[]): number | undefined => {
+    for (const v of vals) {
+      if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.floor(v));
+    }
+    return undefined;
+  };
+
+  const tenantId = pickStr(
+    nestedTenant['tenantId'],
+    nestedTenant['externalTenantId'],
+    nestedTenant['id'],
+    raw['tenantId'],
+    raw['id'],
+    fallbackTenantId,
+  );
+  if (!tenantId || !/^[a-zA-Z0-9._-]+$/.test(tenantId)) return null;
+
+  const domain =
+    pickStr(
+      nestedTenant['primaryDomain'],
+      nestedTenant['domain'],
+      raw['primaryDomain'],
+      raw['domain'],
+      fallbacks?.primaryDomain,
+    ).toLowerCase() || 'mailharbor.local';
+
+  const organizationName =
+    pickStr(
+      nestedTenant['organizationName'],
+      nestedTenant['orgName'],
+      nestedTenant['displayName'],
+      nestedTenant['name'],
+      raw['organizationName'],
+      raw['name'],
+      fallbacks?.organizationName,
+    ).slice(0, 160) || `MailHarbor Tenant (${tenantId.slice(0, 8)})`;
+
+  const rawEmail = pickStr(
+    nestedTenant['contactEmail'],
+    nestedTenant['ownerEmail'],
+    nestedTenant['adminEmail'],
+    nestedTenant['email'],
+    raw['contactEmail'],
+    raw['email'],
+    fallbacks?.contactEmail,
+  ).toLowerCase();
+  const contactEmail = rawEmail.includes('@') ? rawEmail.slice(0, 200) : `admin@${domain}`;
+
+  const rawStatus = pickStr(nestedTenant['status'], raw['status']).toLowerCase();
+  const status: 'active' | 'suspended' | 'grace_period' =
+    rawStatus === 'suspended' ? 'suspended' : rawStatus === 'grace_period' ? 'grace_period' : 'active';
+
+  const planCode =
+    pickStr(
+      nestedTenant['planCode'],
+      nestedSub?.['planCode'],
+      raw['planCode'],
+      fallbacks?.planCode,
+    ) || undefined;
+
+  return {
+    tenantId,
+    organizationName,
+    primaryDomain: domain.slice(0, 160),
+    contactEmail,
+    status,
+    planCode,
+    userCount: pickNum(nestedUsage['userCount'], nestedTenant['userCount']),
+    primaryMailboxCount: pickNum(nestedUsage['primaryMailboxCount'], nestedTenant['primaryMailboxCount']),
+    connectedMailboxCount: pickNum(nestedUsage['connectedMailboxCount'], nestedTenant['connectedMailboxCount']),
+    storageUsedMb: pickNum(nestedUsage['storageUsedMb'], nestedTenant['storageUsedMb']),
+  };
+}
+
+async function upsertAndLinkMailharborTenant(remote: RemoteMailharborTenantInput) {
+  const provisioned = await provisionTenantIdempotent({
+    tenantId: remote.tenantId,
+    organizationName: remote.organizationName,
+    primaryDomain: remote.primaryDomain,
+    contactEmail: remote.contactEmail,
+    planCode: remote.planCode,
+    userCount: remote.userCount,
+    primaryMailboxCount: remote.primaryMailboxCount,
+    connectedMailboxCount: remote.connectedMailboxCount,
+    storageUsedMb: remote.storageUsedMb,
+    source: 'client_api',
+  });
+
+  if (!provisioned.created) {
+    const updates: Record<string, unknown> = {
+      organizationName: remote.organizationName,
+      primaryDomain: remote.primaryDomain,
+      contactEmail: remote.contactEmail,
+      status: remote.status,
+      source: 'client_api',
+      lastSyncedAt: new Date(),
+      updatedAt: new Date(),
+    };
+    if (remote.userCount !== undefined) updates['userCount'] = remote.userCount;
+    if (remote.primaryMailboxCount !== undefined) updates['primaryMailboxCount'] = remote.primaryMailboxCount;
+    if (remote.connectedMailboxCount !== undefined) updates['connectedMailboxCount'] = remote.connectedMailboxCount;
+    if (remote.storageUsedMb !== undefined) updates['storageUsedMb'] = remote.storageUsedMb;
+    await db.update(tenants).set(updates).where(eq(tenants.tenantId, remote.tenantId));
+  }
+
+  let subscription = provisioned.subscription;
+  let licence = provisioned.licence;
+  let entitlement = provisioned.entitlement;
+
+  let plan = subscription
+    ? (await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, subscription.planId)))[0]
+    : undefined;
+  if (!plan && remote.planCode) {
+    [plan] = await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.code, remote.planCode));
+  }
+  if (!plan) {
+    [plan] = await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.code, 'free'));
+  }
+
+  if (!subscription && plan) {
+    [subscription] = await db
+      .insert(tenantSubscriptions)
+      .values({
+        tenantId: remote.tenantId,
+        planId: plan.id,
+        status: remote.status,
+        startsAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .returning();
+  }
+
+  if (!licence && plan) {
+    const now = new Date();
+    const licenceKey = generateLicenceKey();
+    [licence] = await db
+      .insert(licences)
+      .values({
+        licenceKey,
+        tenantId: remote.tenantId,
+        planId: plan.id,
+        status: 'active',
+        issuedAt: now,
+        expiresAt: null,
+        signature: signEntitlementPayload({
+          licenceKey,
+          tenantId: remote.tenantId,
+          planCode: plan.code,
+          status: 'active',
+          issuedAt: now.toISOString(),
+          expiresAt: null,
+        }),
+        notes: 'Assigned during MailHarbor tenant sync & linking.',
+      })
+      .returning();
+  }
+
+  if (!entitlement && plan) {
+    entitlement = await issueSignedEntitlement({
+      tenantId: remote.tenantId,
+      licenceKey: licence?.licenceKey || 'UNASSIGNED',
+      plan,
+      status: subscription?.status || remote.status,
+      expiresAt: licence?.expiresAt ?? subscription?.endsAt ?? null,
+    });
+  }
+
+  const clientSync = entitlement
+    ? await pushTenantEntitlementToClient({
+        tenantId: remote.tenantId,
+        subscription: subscription ?? null,
+        licence: licence ?? null,
+        entitlement,
+        eventType: 'tenant.linked',
+        enqueueOnFailure: true,
+      })
+    : null;
+
+  const [refreshedTenant] = await db.select().from(tenants).where(eq(tenants.tenantId, remote.tenantId));
+
+  return {
+    created: provisioned.created,
+    tenant: refreshedTenant ?? provisioned.tenant,
+    subscription: subscription ?? null,
+    licence: licence ?? null,
+    entitlement: entitlement ?? null,
+    clientSync,
+  };
+}
+
+// Clear all local tenant registry rows in Mailcore Control (never deletes MailHarbor email data)
+adminRouter.post('/tenants/clear', requirePermission('tenants.write'), async (req: AdminRequest, res) => {
+  try {
+    const existing = await db.select({ tenantId: tenants.tenantId }).from(tenants);
+    const deletedQueue = await db
+      .delete(syncQueue)
+      .where(isNotNull(syncQueue.tenantId))
+      .returning({ id: syncQueue.id });
+    await db.delete(entitlements);
+    await db.delete(licences);
+    await db.delete(tenantSubscriptions);
+    await db.delete(tenants);
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenants.cleared',
+      targetType: 'tenant_registry',
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { deletedCount: existing.length, clearedSyncQueue: deletedQueue.length },
+    });
+
+    res.json({ deletedCount: existing.length, clearedSyncQueue: deletedQueue.length });
+  } catch (error) {
+    console.error('Clear tenants failed:', error);
+    res.status(500).json({ error: describeAdminError(error, 'Unable to clear local tenant registry.') });
+  }
+});
+
+// Pull all tenants directly from MailHarbor (GET /api/v1/platform/tenants) and link/assign licences back
+adminRouter.post('/tenants/sync-from-mailharbor', requirePermission('tenants.write'), async (req: AdminRequest, res) => {
+  try {
+    const listRes = await callClientPlatformApi({
+      method: 'GET',
+      path: '/api/v1/platform/tenants',
+    });
+
+    if (!listRes.ok) {
+      const listUnsupported = listRes.statusCode === 404 || listRes.statusCode === 405;
+      await recordAuditLog({
+        adminUserId: req.admin!.id,
+        adminEmail: req.admin!.email,
+        action: 'tenants.sync_from_mailharbor',
+        targetType: 'client_api',
+        ipAddress: req.admin!.ipAddress,
+        result: 'failure',
+        details: { statusCode: listRes.statusCode, listUnsupported, error: listRes.error ?? null },
+      });
+      res.json({
+        ok: false,
+        listEndpointSupported: !listUnsupported,
+        statusCode: listRes.statusCode,
+        error: listUnsupported
+          ? 'MailHarbor does not expose GET /api/v1/platform/tenants yet. Use "Link MailHarbor Tenant" with its Canonical Tenant ID to import and assign its licence directly.'
+          : listRes.error || `MailHarbor returned HTTP ${listRes.statusCode}.`,
+      });
+      return;
+    }
+
+    const payload = listRes.data;
+    let rawList: unknown[] = [];
+    if (Array.isArray(payload)) {
+      rawList = payload;
+    } else if (payload && typeof payload === 'object') {
+      const obj = payload as Record<string, unknown>;
+      if (Array.isArray(obj['tenants'])) rawList = obj['tenants'];
+      else if (Array.isArray(obj['items'])) rawList = obj['items'];
+      else if (Array.isArray(obj['data'])) rawList = obj['data'];
+    }
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let linkedCount = 0;
+    const syncedTenants: Array<{
+      tenantId: string;
+      organizationName: string;
+      created: boolean;
+      licenceKey: string | null;
+      linkedOk: boolean;
+      error?: string;
+    }> = [];
+
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const normalized = normalizeRemoteTenantRecord(entry as Record<string, unknown>);
+      if (!normalized) continue;
+      const outcome = await upsertAndLinkMailharborTenant(normalized);
+      if (outcome.created) createdCount += 1;
+      else updatedCount += 1;
+      if (outcome.clientSync?.ok) linkedCount += 1;
+      syncedTenants.push({
+        tenantId: outcome.tenant.tenantId,
+        organizationName: outcome.tenant.organizationName,
+        created: outcome.created,
+        licenceKey: outcome.licence?.licenceKey ?? null,
+        linkedOk: Boolean(outcome.clientSync?.ok),
+        error: outcome.clientSync?.error,
+      });
+    }
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenants.synced_from_mailharbor',
+      targetType: 'client_api',
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { total: syncedTenants.length, createdCount, updatedCount, linkedCount },
+    });
+
+    res.json({
+      ok: true,
+      listEndpointSupported: true,
+      total: syncedTenants.length,
+      createdCount,
+      updatedCount,
+      linkedCount,
+      results: syncedTenants,
+    });
+  } catch (error) {
+    console.error('Sync from MailHarbor failed:', error);
+    res.status(500).json({ error: describeAdminError(error, 'Unable to sync tenants from MailHarbor.') });
+  }
+});
+
+const linkMailharborSchema = z.object({
+  tenantId: z
+    .string()
+    .trim()
+    .min(3)
+    .max(120)
+    .regex(/^[a-zA-Z0-9._-]+$/, 'Tenant ID may only contain letters, numbers, dots, underscores, or hyphens'),
+  organizationName: z.string().trim().max(160).optional(),
+  primaryDomain: z.string().trim().max(160).optional(),
+  contactEmail: z.string().trim().max(200).optional(),
+  planCode: z.string().trim().max(64).optional(),
+});
+
+// Link a single existing MailHarbor tenant by its Canonical Tenant ID, import it, and push back its active licence & signed entitlement
+adminRouter.post('/tenants/link-mailharbor', requirePermission('tenants.write'), async (req: AdminRequest, res) => {
+  try {
+    const parsed = linkMailharborSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide a valid MailHarbor Canonical Tenant ID.' });
+      return;
+    }
+
+    const tenantId = parsed.data.tenantId;
+    const encodedId = encodeURIComponent(tenantId);
+
+    const profileRes = await callClientPlatformApi({
+      method: 'GET',
+      path: `/api/v1/platform/tenants/${encodedId}`,
+      tenantId,
+    });
+
+    let usageRes = null;
+    if (!profileRes.ok || !profileRes.data || typeof profileRes.data !== 'object') {
+      usageRes = await callClientPlatformApi({
+        method: 'GET',
+        path: `/api/v1/platform/tenants/${encodedId}/usage`,
+        tenantId,
+      });
+    }
+
+    if (!profileRes.ok && !usageRes?.ok) {
+      const upstreamStatus = profileRes.statusCode || usageRes?.statusCode || 0;
+      const status = upstreamStatus === 404 ? 404 : 502;
+      res.status(status).json({
+        error:
+          status === 404
+            ? `MailHarbor did not find tenant "${tenantId}". Verify the Canonical Tenant ID and CLIENT_API_BASE_URL.`
+            : profileRes.error || usageRes?.error || `MailHarbor returned HTTP ${upstreamStatus}.`,
+      });
+      return;
+    }
+
+    const mergedRaw: Record<string, unknown> = {
+      ...(usageRes?.ok && usageRes.data && typeof usageRes.data === 'object'
+        ? (usageRes.data as Record<string, unknown>)
+        : {}),
+      ...(profileRes.ok && profileRes.data && typeof profileRes.data === 'object'
+        ? (profileRes.data as Record<string, unknown>)
+        : {}),
+    };
+
+    const normalized = normalizeRemoteTenantRecord(mergedRaw, tenantId, {
+      organizationName: parsed.data.organizationName || undefined,
+      primaryDomain: parsed.data.primaryDomain || undefined,
+      contactEmail: parsed.data.contactEmail || undefined,
+      planCode: parsed.data.planCode || undefined,
+    });
+
+    if (!normalized) {
+      res.status(400).json({ error: 'Unable to parse tenant record returned by MailHarbor.' });
+      return;
+    }
+
+    const outcome = await upsertAndLinkMailharborTenant(normalized);
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenant.linked_from_mailharbor',
+      targetType: 'tenant',
+      targetId: outcome.tenant.tenantId,
+      ipAddress: req.admin!.ipAddress,
+      result: outcome.clientSync?.ok ? 'success' : 'failure',
+      details: {
+        created: outcome.created,
+        licenceKey: outcome.licence?.licenceKey ?? null,
+        clientSynced: Boolean(outcome.clientSync?.ok),
+        queued: Boolean(outcome.clientSync?.queued),
+      },
+    });
+
+    res.status(outcome.created ? 201 : 200).json(outcome);
+  } catch (error) {
+    console.error('Link MailHarbor tenant failed:', error);
+    res.status(500).json({ error: describeAdminError(error, 'Unable to link MailHarbor tenant.') });
+  }
+});
+
+adminRouter.delete('/tenants/:tenantId', requirePermission('tenants.write'), async (req: AdminRequest, res) => {
+  try {
+    const tenantId = req.params['tenantId'];
+    const [existing] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId));
+    if (!existing) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+    await db.delete(syncQueue).where(eq(syncQueue.tenantId, tenantId));
+    await db.delete(entitlements).where(eq(entitlements.tenantId, tenantId));
+    await db.delete(licences).where(eq(licences.tenantId, tenantId));
+    await db.delete(tenantSubscriptions).where(eq(tenantSubscriptions.tenantId, tenantId));
+    await db.delete(tenants).where(eq(tenants.tenantId, tenantId));
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'tenant.deleted',
+      targetType: 'tenant',
+      targetId: tenantId,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: { organizationName: existing.organizationName },
+    });
+
+    res.json({ deleted: true, tenantId });
+  } catch (error) {
+    console.error('Delete tenant failed:', error);
+    res.status(500).json({ error: describeAdminError(error, 'Unable to remove tenant.') });
   }
 });
 
