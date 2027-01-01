@@ -31,6 +31,8 @@ import {
   callClientPlatformApi,
   callClientTenantApiWithAutoProvision,
   enqueueSyncEvent,
+  extractRemoteEntitlementVersion,
+  isStaleEntitlementVersionResponse,
   isTenantNotFoundResponse,
   normalizeClientBaseUrl,
   provisionTenantOnClient,
@@ -49,6 +51,7 @@ import {
 } from './crypto.ts';
 import {
   buildSignableEntitlementObject,
+  getDefaultPlan,
   issueSignedEntitlement,
   provisionTenantIdempotent,
   signEntitlementAsymmetricToken,
@@ -114,9 +117,23 @@ async function pushTenantEntitlementToClient(params: {
   eventType: string;
   enqueueOnFailure?: boolean;
 }) {
-  let entitlementToken: string;
+  const shouldEnqueue = params.enqueueOnFailure ?? true;
+  let activeEntitlement = params.entitlement;
+
+  const signAndBuildBody = (ent: typeof entitlements.$inferSelect) => {
+    const entitlementToken = signEntitlementAsymmetricToken(ent).token;
+    return buildSubscriptionPushBody({
+      tenantId: params.tenantId,
+      subscription: params.subscription,
+      licence: params.licence,
+      entitlement: ent,
+      entitlementToken,
+    });
+  };
+
+  let body: ReturnType<typeof buildSubscriptionPushBody>;
   try {
-    entitlementToken = signEntitlementAsymmetricToken(params.entitlement).token;
+    body = signAndBuildBody(activeEntitlement);
   } catch (err) {
     return {
       ok: false,
@@ -130,30 +147,184 @@ async function pushTenantEntitlementToClient(params: {
       error: err instanceof Error ? err.message : 'Unable to sign entitlement JWT token.',
     };
   }
-  const clientSync = await callClientTenantApiWithAutoProvision({
+
+  const subPath = `/api/v1/platform/tenants/${encodeURIComponent(params.tenantId)}/subscription`;
+  let clientSync = await callClientTenantApiWithAutoProvision({
     method: 'PUT',
-    path: `/api/v1/platform/tenants/${encodeURIComponent(params.tenantId)}/subscription`,
+    path: subPath,
     tenantId: params.tenantId,
-    planCode: params.entitlement.planCode,
+    planCode: activeEntitlement.planCode,
     eventType: params.eventType,
-    enqueueOnFailure: params.enqueueOnFailure ?? true,
-    body: buildSubscriptionPushBody({
-      tenantId: params.tenantId,
-      subscription: params.subscription,
-      licence: params.licence,
-      entitlement: params.entitlement,
-      entitlementToken,
-    }),
+    enqueueOnFailure: false,
+    body,
   });
+
+  // Auto-recover from HTTP 409 "Stale entitlement version ignored." by synchronizing past MailHarbor's stored version
+  if (!clientSync.ok && isStaleEntitlementVersionResponse(clientSync)) {
+    let remoteVersion = extractRemoteEntitlementVersion(clientSync.data);
+    if (remoteVersion === null) {
+      const profileRes = await callClientPlatformApi({
+        method: 'GET',
+        path: `/api/v1/platform/tenants/${encodeURIComponent(params.tenantId)}`,
+        tenantId: params.tenantId,
+      });
+      if (profileRes.ok) {
+        remoteVersion = extractRemoteEntitlementVersion(profileRes.data);
+      }
+    }
+
+    const [plan] = await db
+      .select()
+      .from(subscriptionPlans)
+      .where(eq(subscriptionPlans.code, activeEntitlement.planCode));
+
+    if (plan) {
+      const bumpAttempts = remoteVersion !== null ? 1 : 2;
+      for (let attempt = 0; attempt < bumpAttempts; attempt++) {
+        const minVersion = Math.max(activeEntitlement.version, remoteVersion ?? activeEntitlement.version) + 1;
+        activeEntitlement = await issueSignedEntitlement({
+          tenantId: params.tenantId,
+          licenceKey: activeEntitlement.licenceKey,
+          plan,
+          status: activeEntitlement.status,
+          expiresAt: activeEntitlement.expiresAt,
+          minVersion,
+          overrides: {
+            maxUsers: activeEntitlement.maxUsers,
+            maxConnectedAccounts: activeEntitlement.maxConnectedAccounts,
+            maxTotalMailboxes: activeEntitlement.maxTotalMailboxes,
+            storageLimitMb: activeEntitlement.storageLimitMb,
+          },
+        });
+
+        try {
+          body = signAndBuildBody(activeEntitlement);
+        } catch (err) {
+          return {
+            ...clientSync,
+            error: err instanceof Error ? err.message : 'Unable to re-sign entitlement JWT token.',
+          };
+        }
+
+        clientSync = await callClientTenantApiWithAutoProvision({
+          method: 'PUT',
+          path: subPath,
+          tenantId: params.tenantId,
+          planCode: activeEntitlement.planCode,
+          eventType: params.eventType,
+          enqueueOnFailure: false,
+          body,
+        });
+
+        if (clientSync.ok || !isStaleEntitlementVersionResponse(clientSync)) {
+          break;
+        }
+        remoteVersion = extractRemoteEntitlementVersion(clientSync.data) ?? remoteVersion;
+      }
+    }
+  }
 
   if (clientSync.ok) {
     await db
       .update(entitlements)
       .set({ syncedToClientAt: new Date() })
-      .where(eq(entitlements.id, params.entitlement.id));
+      .where(eq(entitlements.id, activeEntitlement.id));
+  } else if (shouldEnqueue && params.eventType) {
+    const maxAttempts = await getSettingValue<number>('api_retry_max_attempts', 5);
+    await enqueueSyncEvent({
+      eventType: params.eventType,
+      tenantId: params.tenantId,
+      payload: {
+        method: 'PUT',
+        path: subPath,
+        body,
+        idempotencyKey: `idem_${crypto.randomUUID()}`,
+        entitlementId: activeEntitlement.id,
+      },
+      maxAttempts,
+      lastError: clientSync.error || 'Sync failed',
+    });
+    clientSync = { ...clientSync, queued: true };
   }
 
   return clientSync;
+}
+
+async function revertTenantToFreePlan(params: {
+  tenantId: string;
+  eventType: string;
+  enqueueOnFailure?: boolean;
+}) {
+  const freePlan = await getDefaultPlan();
+  const now = new Date();
+
+  const [subscription] = await db
+    .insert(tenantSubscriptions)
+    .values({
+      tenantId: params.tenantId,
+      planId: freePlan.id,
+      status: 'active',
+      startsAt: now,
+      endsAt: null,
+      customMaxUsers: null,
+      customMaxConnectedAccounts: null,
+      customMaxTotalMailboxes: null,
+      customStorageLimitMb: null,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: tenantSubscriptions.tenantId,
+      set: {
+        planId: freePlan.id,
+        status: 'active',
+        endsAt: null,
+        customMaxUsers: null,
+        customMaxConnectedAccounts: null,
+        customMaxTotalMailboxes: null,
+        customStorageLimitMb: null,
+        updatedAt: now,
+      },
+    })
+    .returning();
+
+  const freeEntitlement = await issueSignedEntitlement({
+    tenantId: params.tenantId,
+    licenceKey: 'UNASSIGNED',
+    plan: freePlan,
+    status: 'active',
+    expiresAt: null,
+  });
+
+  const clientSync = await pushTenantEntitlementToClient({
+    tenantId: params.tenantId,
+    subscription,
+    licence: null,
+    entitlement: freeEntitlement,
+    eventType: params.eventType,
+    enqueueOnFailure: params.enqueueOnFailure ?? true,
+  });
+
+  return { freePlan, subscription, entitlement: freeEntitlement, clientSync };
+}
+
+async function setPlatformSettingUpsert(key: string, value: unknown, description: string, adminId?: number) {
+  await db
+    .insert(platformSettings)
+    .values({
+      key,
+      value,
+      description,
+      updatedByAdminId: adminId ?? null,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: platformSettings.key,
+      set: {
+        value,
+        updatedByAdminId: adminId ?? null,
+        updatedAt: new Date(),
+      },
+    });
 }
 
 // Every administrative endpoint requires verified session/token auth
@@ -295,16 +466,22 @@ adminRouter.get('/tenants', requirePermission('tenants.read'), async (req: Admin
     const planMap = new Map(plans.map((p) => [p.id, p]));
     const subMap = new Map(subs.map((s) => [s.tenantId, s]));
     const licenceMap = new Map<string, typeof allLicences[number]>();
+    const activeLicenceMap = new Map<string, typeof allLicences[number]>();
     for (const l of allLicences) {
       const existing = licenceMap.get(l.tenantId);
       if (!existing || l.issuedAt > existing.issuedAt) licenceMap.set(l.tenantId, l);
+      if (l.status === 'active') {
+        const existingActive = activeLicenceMap.get(l.tenantId);
+        if (!existingActive || l.issuedAt > existingActive.issuedAt) activeLicenceMap.set(l.tenantId, l);
+      }
     }
 
     const enriched = rows
       .map((t) => {
         const sub = subMap.get(t.tenantId);
         const plan = sub ? planMap.get(sub.planId) : undefined;
-        const licence = licenceMap.get(t.tenantId);
+        const activeLicence = activeLicenceMap.get(t.tenantId);
+        const latestLicence = licenceMap.get(t.tenantId);
         return {
           ...t,
           subscriptionStatus: sub?.status ?? 'none',
@@ -315,8 +492,8 @@ adminRouter.get('/tenants', requirePermission('tenants.read'), async (req: Admin
           maxConnectedAccounts: sub?.customMaxConnectedAccounts ?? plan?.maxConnectedAccounts ?? 0,
           maxTotalMailboxes: sub?.customMaxTotalMailboxes ?? plan?.maxTotalMailboxes ?? 0,
           storageLimitMb: sub?.customStorageLimitMb ?? plan?.storageLimitMb ?? 0,
-          licenceKey: licence?.licenceKey ?? null,
-          licenceStatus: licence?.status ?? null,
+          licenceKey: activeLicence?.licenceKey ?? null,
+          licenceStatus: activeLicence?.status ?? latestLicence?.status ?? null,
         };
       })
       .filter((t) => {
@@ -517,6 +694,7 @@ interface RemoteMailharborTenantInput {
   primaryMailboxCount?: number;
   connectedMailboxCount?: number;
   storageUsedMb?: number;
+  remoteEntitlementVersion?: number | null;
 }
 
 function normalizeRemoteTenantRecord(
@@ -616,6 +794,7 @@ function normalizeRemoteTenantRecord(
     primaryMailboxCount: pickNum(nestedUsage['primaryMailboxCount'], nestedTenant['primaryMailboxCount']),
     connectedMailboxCount: pickNum(nestedUsage['connectedMailboxCount'], nestedTenant['connectedMailboxCount']),
     storageUsedMb: pickNum(nestedUsage['storageUsedMb'], nestedTenant['storageUsedMb']),
+    remoteEntitlementVersion: extractRemoteEntitlementVersion(raw),
   };
 }
 
@@ -709,6 +888,22 @@ async function upsertAndLinkMailharborTenant(remote: RemoteMailharborTenantInput
       plan,
       status: subscription?.status || remote.status,
       expiresAt: licence?.expiresAt ?? subscription?.endsAt ?? null,
+      minVersion:
+        typeof remote.remoteEntitlementVersion === 'number' ? remote.remoteEntitlementVersion + 1 : undefined,
+    });
+  } else if (
+    entitlement &&
+    plan &&
+    typeof remote.remoteEntitlementVersion === 'number' &&
+    entitlement.version <= remote.remoteEntitlementVersion
+  ) {
+    entitlement = await issueSignedEntitlement({
+      tenantId: remote.tenantId,
+      licenceKey: licence?.licenceKey || entitlement.licenceKey || 'UNASSIGNED',
+      plan,
+      status: subscription?.status || remote.status,
+      expiresAt: licence?.expiresAt ?? subscription?.endsAt ?? null,
+      minVersion: remote.remoteEntitlementVersion + 1,
     });
   }
 
@@ -768,52 +963,76 @@ adminRouter.post('/tenants/clear', requirePermission('tenants.write'), async (re
 // Pull all tenants directly from MailHarbor (GET /api/v1/platform/tenants, supporting pagination) and link/assign licences back
 adminRouter.post('/tenants/sync-from-mailharbor', requirePermission('tenants.write'), async (req: AdminRequest, res) => {
   try {
+    const currentClientBaseUrl = normalizeClientBaseUrl(
+      await getSettingValue<string>('client_api_base_url', process.env['CLIENT_API_BASE_URL'] || ''),
+    );
+    const cachedUnsupportedUrl = await getSettingValue<string>('mailharbor_list_tenants_unsupported_url', '');
+    const forceDiscover = req.query['forceDiscover'] === 'true' || req.body?.forceDiscover === true;
+
     const rawList: unknown[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | null = null;
     let firstError: { statusCode: number; error?: string } | null = null;
-    let listSupported = true;
+    let listSupported = !(
+      !forceDiscover &&
+      currentClientBaseUrl &&
+      cachedUnsupportedUrl &&
+      cachedUnsupportedUrl === currentClientBaseUrl
+    );
 
-    for (let page = 0; page < 10; page++) {
-      const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
-      const listRes = await callClientPlatformApi({
-        method: 'GET',
-        path: `/api/v1/platform/tenants${qs}`,
-      });
+    if (!listSupported) {
+      firstError = { statusCode: 405, error: 'GET /api/v1/platform/tenants is not enabled on MailHarbor.' };
+    } else {
+      for (let page = 0; page < 10; page++) {
+        const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+        const listRes = await callClientPlatformApi({
+          method: 'GET',
+          path: `/api/v1/platform/tenants${qs}`,
+          suppressLogOnStatuses: page === 0 ? [404, 405] : undefined,
+        });
 
-      if (!listRes.ok) {
-        if (page === 0) {
-          listSupported = listRes.statusCode !== 404 && listRes.statusCode !== 405;
-          firstError = { statusCode: listRes.statusCode, error: listRes.error };
+        if (!listRes.ok) {
+          if (page === 0) {
+            listSupported = listRes.statusCode !== 404 && listRes.statusCode !== 405;
+            firstError = { statusCode: listRes.statusCode, error: listRes.error };
+            if (!listSupported && currentClientBaseUrl) {
+              await setPlatformSettingUpsert(
+                'mailharbor_list_tenants_unsupported_url',
+                currentClientBaseUrl,
+                'Caches MailHarbor URLs that do not expose GET /api/v1/platform/tenants to avoid repeated 405 probes.',
+                req.admin!.id,
+              );
+            }
+          }
+          break;
         }
-        break;
-      }
 
-      const payload = listRes.data;
-      let pageItems: unknown[] = [];
-      let nextCursor: string | null = null;
+        const payload = listRes.data;
+        let pageItems: unknown[] = [];
+        let nextCursor: string | null = null;
 
-      if (Array.isArray(payload)) {
-        pageItems = payload;
-      } else if (payload && typeof payload === 'object') {
-        const obj = payload as Record<string, unknown>;
-        if (Array.isArray(obj['tenants'])) pageItems = obj['tenants'];
-        else if (Array.isArray(obj['items'])) pageItems = obj['items'];
-        else if (Array.isArray(obj['data'])) pageItems = obj['data'];
+        if (Array.isArray(payload)) {
+          pageItems = payload;
+        } else if (payload && typeof payload === 'object') {
+          const obj = payload as Record<string, unknown>;
+          if (Array.isArray(obj['tenants'])) pageItems = obj['tenants'];
+          else if (Array.isArray(obj['items'])) pageItems = obj['items'];
+          else if (Array.isArray(obj['data'])) pageItems = obj['data'];
 
-        if (typeof obj['nextCursor'] === 'string' && obj['nextCursor'].trim()) {
-          nextCursor = obj['nextCursor'].trim();
-        } else if (typeof obj['cursor'] === 'string' && obj['cursor'].trim() && obj['hasMore'] === true) {
-          nextCursor = obj['cursor'].trim();
+          if (typeof obj['nextCursor'] === 'string' && obj['nextCursor'].trim()) {
+            nextCursor = obj['nextCursor'].trim();
+          } else if (typeof obj['cursor'] === 'string' && obj['cursor'].trim() && obj['hasMore'] === true) {
+            nextCursor = obj['cursor'].trim();
+          }
         }
-      }
 
-      rawList.push(...pageItems);
-      if (!nextCursor || seenCursors.has(nextCursor) || pageItems.length === 0) {
-        break;
+        rawList.push(...pageItems);
+        if (!nextCursor || seenCursors.has(nextCursor) || pageItems.length === 0) {
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
       }
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
     }
 
     // Deduplicate remote tenant records by canonical tenantId
@@ -1637,6 +1856,84 @@ adminRouter.patch('/plans/:id', requirePermission('plans.write'), async (req: Ad
   }
 });
 
+adminRouter.delete('/plans/:id', requirePermission('plans.write'), async (req: AdminRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid plan ID.' });
+      return;
+    }
+    const [existing] = await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, id));
+    if (!existing) {
+      res.status(404).json({ error: 'Plan not found.' });
+      return;
+    }
+    if (existing.isDefault || existing.code === 'free') {
+      res.status(400).json({ error: 'The default Free plan cannot be deleted.' });
+      return;
+    }
+
+    const freePlan = await getDefaultPlan();
+    const affectedSubs = await db
+      .select()
+      .from(tenantSubscriptions)
+      .where(eq(tenantSubscriptions.planId, existing.id));
+
+    // Reassign any licences referencing the deleted plan so FK constraints remain valid and tenants revert cleanly
+    await db
+      .update(licences)
+      .set({
+        planId: freePlan.id,
+        status: 'revoked',
+        notes: `Plan "${existing.name}" deleted; tenant reverted to Free plan.`,
+        updatedAt: new Date(),
+      })
+      .where(eq(licences.planId, existing.id));
+
+    let deliveredCount = 0;
+    let queuedCount = 0;
+    for (const sub of affectedSubs) {
+      const reverted = await revertTenantToFreePlan({
+        tenantId: sub.tenantId,
+        eventType: 'plan.deleted',
+        enqueueOnFailure: true,
+      });
+      if (reverted.clientSync.ok) deliveredCount += 1;
+      else if (reverted.clientSync.queued) queuedCount += 1;
+    }
+
+    await db.delete(subscriptionPlans).where(eq(subscriptionPlans.id, existing.id));
+
+    await recordAuditLog({
+      adminUserId: req.admin!.id,
+      adminEmail: req.admin!.email,
+      action: 'plan.deleted',
+      targetType: 'subscription_plan',
+      targetId: existing.code,
+      ipAddress: req.admin!.ipAddress,
+      result: 'success',
+      details: {
+        name: existing.name,
+        revertedTenants: affectedSubs.length,
+        deliveredCount,
+        queuedCount,
+      },
+    });
+
+    res.json({
+      deleted: true,
+      id: existing.id,
+      code: existing.code,
+      revertedTenants: affectedSubs.length,
+      deliveredCount,
+      queuedCount,
+    });
+  } catch (error) {
+    console.error('Delete plan failed:', error);
+    res.status(500).json({ error: describeAdminError(error, 'Unable to delete subscription plan.') });
+  }
+});
+
 const assignSubscriptionSchema = z.object({
   planId: z.number().int().positive(),
   status: z.enum(['active', 'grace_period', 'suspended', 'cancelled']).default('active'),
@@ -2133,18 +2430,54 @@ adminRouter.post('/licences/:id/status', requirePermission('licences.write'), as
       return;
     }
 
+    if (status === 'revoked') {
+      const reverted = await revertTenantToFreePlan({
+        tenantId: updated.tenantId,
+        eventType: 'licence.revoked',
+        enqueueOnFailure: true,
+      });
+
+      await recordAuditLog({
+        adminUserId: req.admin!.id,
+        adminEmail: req.admin!.email,
+        action: 'licence.revoked',
+        targetType: 'licence',
+        targetId: updated.licenceKey,
+        ipAddress: req.admin!.ipAddress,
+        result: 'success',
+        details: {
+          tenantId: updated.tenantId,
+          revertedToPlan: reverted.freePlan.code,
+          clientSynced: reverted.clientSync.ok,
+          queued: reverted.clientSync.queued,
+        },
+      });
+      res.json({
+        licence: updated,
+        subscription: reverted.subscription,
+        entitlement: reverted.entitlement,
+        revertedToFree: true,
+        clientSync: reverted.clientSync,
+      });
+      return;
+    }
+
     const subStatus =
       status === 'active'
         ? 'active'
         : status === 'suspended'
           ? 'suspended'
-          : status === 'revoked'
-            ? 'cancelled'
-            : 'grace_period';
+          : 'grace_period';
+
+    const subUpdateValues: Record<string, unknown> = { status: subStatus, updatedAt: new Date() };
+    if (status === 'active') {
+      subUpdateValues['planId'] = updated.planId;
+      subUpdateValues['endsAt'] = updated.expiresAt;
+    }
 
     const [sub] = await db
       .update(tenantSubscriptions)
-      .set({ status: subStatus, updatedAt: new Date() })
+      .set(subUpdateValues)
       .where(eq(tenantSubscriptions.tenantId, updated.tenantId))
       .returning();
 
@@ -2211,6 +2544,15 @@ adminRouter.delete('/licences/:id', requirePermission('licences.write'), async (
       res.status(404).json({ error: 'Licence not found.' });
       return;
     }
+
+    // Revert the tenant to the Free plan BEFORE deleting the licence's old entitlement rows
+    // so the new entitlement version strictly increments instead of resetting to v1 (preventing 409 errors).
+    const reverted = await revertTenantToFreePlan({
+      tenantId: existing.tenantId,
+      eventType: 'licence.deleted',
+      enqueueOnFailure: true,
+    });
+
     await db.delete(entitlements).where(eq(entitlements.licenceKey, existing.licenceKey));
     await db.delete(licences).where(eq(licences.id, id));
 
@@ -2222,10 +2564,25 @@ adminRouter.delete('/licences/:id', requirePermission('licences.write'), async (
       targetId: existing.licenceKey,
       ipAddress: req.admin!.ipAddress,
       result: 'success',
-      details: { tenantId: existing.tenantId, planId: existing.planId },
+      details: {
+        tenantId: existing.tenantId,
+        planId: existing.planId,
+        revertedToPlan: reverted.freePlan.code,
+        clientSynced: reverted.clientSync.ok,
+        queued: reverted.clientSync.queued,
+      },
     });
 
-    res.json({ deleted: true, id, licenceKey: existing.licenceKey });
+    res.json({
+      deleted: true,
+      id,
+      licenceKey: existing.licenceKey,
+      tenantId: existing.tenantId,
+      revertedToFree: true,
+      subscription: reverted.subscription,
+      entitlement: reverted.entitlement,
+      clientSync: reverted.clientSync,
+    });
   } catch (error) {
     console.error('Delete licence failed:', error);
     res.status(500).json({ error: describeAdminError(error, 'Unable to delete licence.') });
@@ -2885,6 +3242,14 @@ adminRouter.put('/settings', requirePermission('settings.write'), async (req: Ad
         .update(platformSettings)
         .set({ value, updatedByAdminId: req.admin!.id, updatedAt: new Date() })
         .where(eq(platformSettings.key, key));
+      if (key === 'client_api_base_url') {
+        await setPlatformSettingUpsert(
+          'mailharbor_list_tenants_unsupported_url',
+          '',
+          'Caches MailHarbor URLs that do not expose GET /api/v1/platform/tenants to avoid repeated 405 probes.',
+          req.admin!.id,
+        );
+      }
       updatedKeys.push(key);
     }
 

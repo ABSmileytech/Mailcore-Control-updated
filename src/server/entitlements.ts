@@ -145,6 +145,7 @@ export async function issueSignedEntitlement(params: {
   plan: typeof subscriptionPlans.$inferSelect;
   status: string;
   expiresAt?: Date | null;
+  minVersion?: number;
   overrides?: {
     maxUsers?: number | null;
     maxConnectedAccounts?: number | null;
@@ -159,7 +160,11 @@ export async function issueSignedEntitlement(params: {
     .orderBy(desc(entitlements.version))
     .limit(1);
 
-  const nextVersion = existing.length > 0 ? existing[0].version + 1 : 1;
+  const localNext = existing.length > 0 ? existing[0].version + 1 : 1;
+  const nextVersion =
+    typeof params.minVersion === 'number' && Number.isFinite(params.minVersion)
+      ? Math.max(localNext, Math.floor(params.minVersion))
+      : localNext;
   const maxUsers = params.overrides?.maxUsers ?? params.plan.maxUsers;
   const maxPrimaryMailboxes = params.plan.maxPrimaryMailboxes;
   const maxConnectedAccounts = params.overrides?.maxConnectedAccounts ?? params.plan.maxConnectedAccounts;

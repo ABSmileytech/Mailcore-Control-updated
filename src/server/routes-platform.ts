@@ -77,6 +77,7 @@ async function logSuccess(req: AdminRequest, statusCode: number, startedAt: numb
 // Enforce allowed HTTP methods before auth so wrong methods return a clean 405 instead of 401/404
 const ALLOWED_METHODS_BY_ROUTE: Array<{ pattern: RegExp; methods: string[] }> = [
   { pattern: /^\/health\/?$/, methods: ['GET'] },
+  { pattern: /^\/plans\/?$/, methods: ['GET'] },
   { pattern: /^\/tenants\/?$/, methods: ['POST'] },
   { pattern: /^\/licences\/validate\/?$/, methods: ['POST'] },
   { pattern: /^\/tenants\/[^/]+\/?$/, methods: ['GET'] },
@@ -116,6 +117,41 @@ platformRouter.get('/health', async (req: AdminRequest, res) => {
     apiVersion: 'v1',
     timestamp: new Date().toISOString(),
   });
+});
+
+platformRouter.get('/plans', async (req: AdminRequest, res) => {
+  const startedAt = Date.now();
+  try {
+    const allPlans = await db.select().from(subscriptionPlans).orderBy(subscriptionPlans.priceMonthlyCents);
+    const activePlans = allPlans
+      .filter((p) => p.status === 'active' && p.isPublic)
+      .sort((a, b) => {
+        if (a.code === 'enterprise' && b.code !== 'enterprise') return 1;
+        if (b.code === 'enterprise' && a.code !== 'enterprise') return -1;
+        return a.priceMonthlyCents - b.priceMonthlyCents;
+      })
+      .map((p) => ({
+        id: p.id,
+        code: p.code,
+        name: p.name,
+        description: p.description,
+        priceMonthlyCents: p.priceMonthlyCents,
+        currency: p.currency,
+        maxUsers: p.maxUsers,
+        maxPrimaryMailboxes: p.maxPrimaryMailboxes,
+        maxConnectedAccounts: p.maxConnectedAccounts,
+        maxTotalMailboxes: p.maxTotalMailboxes,
+        features: p.features,
+        isDefault: p.isDefault,
+        isPublic: p.isPublic,
+        status: p.status,
+      }));
+    await logSuccess(req, 200, startedAt);
+    res.json({ plans: activePlans });
+  } catch (error) {
+    console.error('Platform plans fetch failed:', error);
+    res.status(500).json({ error: 'Failed to retrieve subscription plans.' });
+  }
 });
 
 platformRouter.post('/tenants', async (req: AdminRequest, res) => {
@@ -334,7 +370,17 @@ platformRouter.put('/tenants/:tenantId/subscription', async (req: AdminRequest, 
       status: sub.status,
     });
 
-    const responseBody = { subscription: sub, entitlement };
+    let entitlementToken: string | null = null;
+    try {
+      entitlementToken = signEntitlementAsymmetricToken(entitlement).token;
+    } catch {
+      entitlementToken = null;
+    }
+
+    const responseBody = {
+      subscription: sub,
+      entitlement: entitlementToken ? { ...entitlement, entitlementToken } : entitlement,
+    };
     await saveIdempotencyResponse(
       String(req.headers['x-idempotency-key'] || ''),
       req.originalUrl.split('?')[0],

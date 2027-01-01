@@ -71,6 +71,12 @@ const API_ENDPOINTS_DOC = [
     response: `{ "status": "healthy", "service": "mailcore-super-admin", "apiVersion": "v1", "timestamp": "2026-12-31T01:30:00.000Z" }`,
   },
   {
+    method: 'GET',
+    path: '/api/v1/platform/plans',
+    summary: 'Returns all active public subscription plans, pricing, limits, and feature flags for MailHarbor live sync.',
+    response: `{ "plans": [{ "code": "free", "name": "Free Plan", "maxUsers": 1, "maxPrimaryMailboxes": 1, "maxConnectedAccounts": 3, "maxTotalMailboxes": 4 }] }`,
+  },
+  {
     method: 'POST',
     path: '/api/v1/platform/tenants',
     summary: 'Idempotent tenant provisioning. Assigns default Free plan, issues active licence, and returns signed entitlement.',

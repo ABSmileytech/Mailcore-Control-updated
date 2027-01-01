@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Pencil, Plus, X } from 'lucide-react';
+import { Pencil, Plus, Trash2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { AdminUser, PlanFeatures, SubscriptionPlan, TenantRow } from '../types/admin.ts';
-import { ErrorBanner, NoticeBanner, StatusText, TableSkeleton } from './StatusText.tsx';
+import { ConfirmModal, ErrorBanner, NoticeBanner, StatusText, TableSkeleton } from './StatusText.tsx';
 
 const DEFAULT_FEATURES: PlanFeatures = {
   customDomains: false,
@@ -47,6 +47,8 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
   const [editingPlan, setEditingPlan] = useState<SubscriptionPlan | null>(null);
   const [creatingPlan, setCreatingPlan] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SubscriptionPlan | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const [form, setForm] = useState({
     code: '',
@@ -174,6 +176,39 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     }
   }
 
+  async function handleDeletePlan() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        deleted: boolean;
+        revertedTenants: number;
+        deliveredCount: number;
+        queuedCount: number;
+      }>(`/api/admin/plans/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      const revertNote =
+        res.revertedTenants > 0
+          ? ` ${res.revertedTenants} tenant(s) reverted to Free plan (${res.deliveredCount} synced live${
+              res.queuedCount > 0 ? `, ${res.queuedCount} queued` : ''
+            }).`
+          : '';
+      setNotice(`Plan "${deleteTarget.name}" deleted.${revertNote}`);
+      if (assignPlanId === deleteTarget.id) {
+        const remaining = plans.filter((p) => p.id !== deleteTarget.id);
+        setAssignPlanId(remaining[0]?.id ?? 0);
+      }
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete subscription plan.');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   async function handleAssignSubscription(e: FormEvent) {
     e.preventDefault();
     if (!assignTenantId || !assignPlanId) return;
@@ -279,14 +314,27 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                 </div>
 
               {canWritePlans && (
-                <button
-                  type="button"
-                  onClick={() => openEdit(plan)}
-                  className="mt-5 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
-                >
-                  <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                  Configure Plan Limits
-                </button>
+                <div className="mt-5 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(plan)}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                    Configure Plan Limits
+                  </button>
+                  {!plan.isDefault && plan.code !== 'free' && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(plan)}
+                      title={`Delete ${plan.name}`}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 transition-colors shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      Delete
+                    </button>
+                  )}
+                </div>
               )}
             </div>
             );
@@ -526,6 +574,17 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
           </form>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Delete plan "${deleteTarget?.name || ''}"?`}
+        description="This permanently removes the plan. Any tenants currently on this plan will be moved back to the Free Plan and synced to MailHarbor."
+        confirmLabel="Delete Plan"
+        destructive
+        busy={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={handleDeletePlan}
+      />
     </div>
   );
 }

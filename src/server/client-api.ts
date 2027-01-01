@@ -55,6 +55,7 @@ export async function callClientPlatformApi(options: {
   eventType?: string;
   enqueueOnFailure?: boolean;
   idempotencyKey?: string;
+  suppressLogOnStatuses?: number[];
 }): Promise<OutboundApiResult> {
   const rawBaseUrl = await getSettingValue<string>(
     'client_api_base_url',
@@ -243,17 +244,22 @@ export async function callClientPlatformApi(options: {
         ? String((parsed as Record<string, unknown>)['error'])
         : null;
 
-    await db.insert(apiRequestLogs).values({
-      direction: 'outbound',
-      method: options.method,
-      endpoint: currentPath,
-      tenantId: options.tenantId ?? null,
-      statusCode: res.status,
-      latencyMs,
-      idempotencyKey: idemKey,
-      keyId: kp.keyId,
-      errorMessage: res.ok ? null : upstreamError ? `HTTP ${res.status}: ${upstreamError}` : `HTTP ${res.status}`,
-    });
+    const shouldSuppressLog =
+      !res.ok && Boolean(options.suppressLogOnStatuses?.includes(res.status));
+
+    if (!shouldSuppressLog) {
+      await db.insert(apiRequestLogs).values({
+        direction: 'outbound',
+        method: options.method,
+        endpoint: currentPath,
+        tenantId: options.tenantId ?? null,
+        statusCode: res.status,
+        latencyMs,
+        idempotencyKey: idemKey,
+        keyId: kp.keyId,
+        errorMessage: res.ok ? null : upstreamError ? `HTTP ${res.status}: ${upstreamError}` : `HTTP ${res.status}`,
+      });
+    }
 
     if (!res.ok) {
       const errMsg = upstreamError
@@ -383,6 +389,59 @@ export function isTenantNotFoundResponse(result: Pick<OutboundApiResult, 'status
   const combined = parts.join(' ').toLowerCase();
   if (!combined) return false;
   return combined.includes('tenant not found') || combined.includes('provision the tenant');
+}
+
+export function isStaleEntitlementVersionResponse(
+  result: Pick<OutboundApiResult, 'statusCode' | 'error' | 'data'>,
+): boolean {
+  if (result.statusCode !== 409) return false;
+  const parts: string[] = [];
+  if (typeof result.error === 'string') parts.push(result.error);
+  if (result.data && typeof result.data === 'object') {
+    const record = result.data as Record<string, unknown>;
+    if (typeof record['error'] === 'string') parts.push(record['error']);
+    if (typeof record['message'] === 'string') parts.push(record['message']);
+  }
+  const combined = parts.join(' ').toLowerCase();
+  return combined.includes('stale') || (combined.includes('version') && combined.includes('entitlement'));
+}
+
+export function extractRemoteEntitlementVersion(data: unknown): number | null {
+  if (!data || typeof data !== 'object') return null;
+  const root = data as Record<string, unknown>;
+  const candidates: unknown[] = [
+    root['currentVersion'],
+    root['remoteVersion'],
+    root['latestVersion'],
+    root['entitlementVersion'],
+    root['version'],
+  ];
+
+  for (const nestedKey of ['entitlement', 'subscription', 'tenant', 'data', 'currentEntitlement']) {
+    const nested = root[nestedKey];
+    if (nested && typeof nested === 'object') {
+      const obj = nested as Record<string, unknown>;
+      candidates.push(
+        obj['entitlementVersion'],
+        obj['currentVersion'],
+        obj['version'],
+      );
+      const deep = obj['entitlement'];
+      if (deep && typeof deep === 'object') {
+        const deepObj = deep as Record<string, unknown>;
+        candidates.push(deepObj['version'], deepObj['entitlementVersion']);
+      }
+    }
+  }
+
+  let highest: number | null = null;
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c >= 0) {
+      const n = Math.floor(c);
+      if (highest === null || n > highest) highest = n;
+    }
+  }
+  return highest;
 }
 
 function extractTenantIdFromPath(path: string): string | null {

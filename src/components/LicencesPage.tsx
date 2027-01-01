@@ -125,19 +125,23 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     setBusy(true);
     setError(null);
     try {
-      const res = await apiRequest<{ clientSync?: { ok: boolean; queued: boolean } }>(
+      const res = await apiRequest<{
+        revertedToFree?: boolean;
+        clientSync?: { ok: boolean; queued: boolean };
+      }>(
         `/api/admin/licences/${confirmTarget.licence.id}/status`,
         {
           method: 'POST',
           body: JSON.stringify({ status: confirmTarget.nextStatus }),
         },
       );
+      const revertNote = res.revertedToFree ? ' Tenant returned to the Free Plan.' : '';
       setNotice(
-        `Licence ${confirmTarget.licence.licenceKey} marked as ${confirmTarget.nextStatus}.${
+        `Licence ${confirmTarget.licence.licenceKey} marked as ${confirmTarget.nextStatus}.${revertNote}${
           res.clientSync?.ok
-            ? ' Synced to client API.'
+            ? ' Synced live to MailHarbor.'
             : res.clientSync?.queued
-              ? ' Queued for client API delivery.'
+              ? ' Queued for MailHarbor delivery.'
               : ''
         }`,
       );
@@ -155,10 +159,22 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     setDeleting(true);
     setError(null);
     try {
-      await apiRequest(`/api/admin/licences/${deleteTarget.id}`, {
+      const res = await apiRequest<{
+        revertedToFree?: boolean;
+        clientSync?: { ok: boolean; queued: boolean };
+      }>(`/api/admin/licences/${deleteTarget.id}`, {
         method: 'DELETE',
       });
-      setNotice(`Licence ${deleteTarget.licenceKey} deleted from Mailcore Control.`);
+      const syncNote = res.clientSync?.ok
+        ? ' Synced live to MailHarbor.'
+        : res.clientSync?.queued
+          ? ' Queued for MailHarbor delivery.'
+          : '';
+      setNotice(
+        `Licence ${deleteTarget.licenceKey} deleted.${
+          res.revertedToFree ? ' Tenant returned to the Free Plan.' : ''
+        }${syncNote}`,
+      );
       setDeleteTarget(null);
       await loadAll();
     } catch (err) {
@@ -522,7 +538,11 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
       <ConfirmModal
         open={Boolean(confirmTarget)}
         title={`Change licence status to ${confirmTarget?.nextStatus}?`}
-        description={`This updates licence ${confirmTarget?.licence.licenceKey} and records the change in the immutable audit trail.`}
+        description={
+          confirmTarget?.nextStatus === 'revoked'
+            ? `This revokes licence ${confirmTarget.licence.licenceKey}, returns the tenant back to the Free Plan on the tenant dashboard and in MailHarbor, and records the change in the audit trail.`
+            : `This updates licence ${confirmTarget?.licence.licenceKey}, syncs the change to MailHarbor, and records it in the immutable audit trail.`
+        }
         confirmLabel="Confirm Update"
         destructive={confirmTarget?.nextStatus === 'revoked' || confirmTarget?.nextStatus === 'suspended'}
         busy={busy}
@@ -533,7 +553,7 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
       <ConfirmModal
         open={Boolean(deleteTarget)}
         title={`Delete licence ${deleteTarget?.licenceKey || ''}?`}
-        description="This permanently removes this licence and its entitlement snapshots from Mailcore Control. This action is recorded in the audit log."
+        description="This permanently removes the licence, returns the tenant back to the Free Plan on the tenant dashboard and in MailHarbor, and records the action in the audit log."
         confirmLabel="Delete Licence"
         destructive
         busy={deleting}

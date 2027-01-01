@@ -23,7 +23,11 @@ import {
   signAsymmetricJwt,
   verifyAsymmetricJwt,
 } from '../src/server/asymmetric-jwt.ts';
-import { isTenantNotFoundResponse } from '../src/server/client-api.ts';
+import {
+  extractRemoteEntitlementVersion,
+  isStaleEntitlementVersionResponse,
+  isTenantNotFoundResponse,
+} from '../src/server/client-api.ts';
 
 describe('Administrator Authentication & Cryptography', () => {
   it('hashes passwords with unique per-user salt via scrypt and verifies accurately', async () => {
@@ -311,5 +315,43 @@ describe('Outbound MailHarbor 404 Tenant Auto-Provision Detection', () => {
       }),
       false,
     );
+  });
+
+  it('detects stale entitlement version 409 conflicts and extracts remote version numbers', () => {
+    assert.equal(
+      isStaleEntitlementVersionResponse({
+        statusCode: 409,
+        error: 'MailHarbor API returned HTTP 409: Stale entitlement version ignored.',
+        data: null,
+      }),
+      true,
+    );
+    assert.equal(
+      isStaleEntitlementVersionResponse({
+        statusCode: 409,
+        error: 'MailHarbor API returned HTTP 409',
+        data: { error: 'Duplicate tenant already exists.' },
+      }),
+      false,
+    );
+    assert.equal(
+      isStaleEntitlementVersionResponse({
+        statusCode: 400,
+        error: 'Stale entitlement version ignored.',
+        data: null,
+      }),
+      false,
+    );
+
+    assert.equal(extractRemoteEntitlementVersion({ currentVersion: 7 }), 7);
+    assert.equal(extractRemoteEntitlementVersion({ entitlement: { version: 12 } }), 12);
+    assert.equal(
+      extractRemoteEntitlementVersion({
+        tenant: { id: 't1', subscription: { entitlementVersion: 4 } },
+        subscription: { entitlementVersion: 9 },
+      }),
+      9,
+    );
+    assert.equal(extractRemoteEntitlementVersion({ ok: true }), null);
   });
 });

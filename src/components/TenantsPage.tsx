@@ -404,9 +404,11 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
 
       const extraNote = !res.listEndpointSupported && res.error ? ` ${res.error}` : '';
       setNotice(
-        `Synced ${res.total ?? 0} tenant(s) from MailHarbor (${res.createdCount ?? 0} imported, ${
-          res.updatedCount ?? 0
-        } updated, ${res.linkedCount ?? 0} licence(s) pushed back live).${extraNote}`,
+        res.listEndpointSupported
+          ? `Synced ${res.total ?? 0} tenant(s) from MailHarbor (${res.createdCount ?? 0} imported, ${
+              res.updatedCount ?? 0
+            } updated, ${res.linkedCount ?? 0} licence(s) pushed back live).`
+          : `Synced ${res.updatedCount ?? 0} of ${res.total ?? 0} registered tenant(s) with MailHarbor.${extraNote}`,
       );
       await loadTenants();
     } catch (err) {
