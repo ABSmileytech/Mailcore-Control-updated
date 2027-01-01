@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { KeyRound, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
+import { KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { AdminUser, LicenceRow, SubscriptionPlan, TenantRow } from '../types/admin.ts';
 import { ConfirmModal, ErrorBanner, NoticeBanner, StatusText, TableSkeleton, formatDate, formatDateTime } from './StatusText.tsx';
@@ -33,6 +33,8 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
   } | null>(null);
 
   const [confirmTarget, setConfirmTarget] = useState<{ licence: LicenceRow; nextStatus: 'suspended' | 'revoked' | 'active' } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<LicenceRow | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   async function loadAll() {
     setLoading(true);
@@ -145,6 +147,24 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
       setError(err instanceof Error ? err.message : 'Unable to update licence status.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleDeleteLicence() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/licences/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      setNotice(`Licence ${deleteTarget.licenceKey} deleted from Mailcore Control.`);
+      setDeleteTarget(null);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete licence.');
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -419,6 +439,15 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                                 Revoke
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(lic)}
+                              title={`Delete licence ${lic.licenceKey}`}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              Delete
+                            </button>
                           </>
                         )}
                       </div>
@@ -499,6 +528,17 @@ export function LicencesPage({ currentAdmin }: { currentAdmin: AdminUser }) {
         busy={busy}
         onCancel={() => setConfirmTarget(null)}
         onConfirm={handleStatusChange}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Delete licence ${deleteTarget?.licenceKey || ''}?`}
+        description="This permanently removes this licence and its entitlement snapshots from Mailcore Control. This action is recorded in the audit log."
+        confirmLabel="Delete Licence"
+        destructive
+        busy={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={handleDeleteLicence}
       />
     </div>
   );

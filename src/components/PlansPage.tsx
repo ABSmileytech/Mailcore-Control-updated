@@ -56,7 +56,6 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     maxPrimaryMailboxes: 1,
     maxConnectedAccounts: 3,
     maxTotalMailboxes: 4,
-    storageLimitMb: 5120,
     priceMonthlyCents: 0,
     currency: 'NGN',
     status: 'active' as 'active' | 'draft' | 'archived',
@@ -106,7 +105,6 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
       maxPrimaryMailboxes: plan.maxPrimaryMailboxes,
       maxConnectedAccounts: plan.maxConnectedAccounts,
       maxTotalMailboxes: plan.maxTotalMailboxes,
-      storageLimitMb: plan.storageLimitMb,
       priceMonthlyCents: plan.priceMonthlyCents,
       currency: plan.currency,
       status: plan.status,
@@ -126,7 +124,6 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
       maxPrimaryMailboxes: 5,
       maxConnectedAccounts: 10,
       maxTotalMailboxes: 15,
-      storageLimitMb: 25600,
       priceMonthlyCents: 250000,
       currency: 'NGN',
       status: 'active',
@@ -273,12 +270,6 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                     <div className="flex justify-between">
                       <dt className="text-slate-600">Max connected mailboxes</dt>
                       <dd className="font-mono font-semibold tabular-nums text-slate-900">{formatLimit(plan.code, plan.maxTotalMailboxes)}</dd>
-                    </div>
-                    <div className="flex justify-between">
-                      <dt className="text-slate-600">Storage limit</dt>
-                      <dd className="font-mono font-medium tabular-nums text-slate-900">
-                        {plan.code === 'enterprise' ? 'Custom' : `${(plan.storageLimitMb / 1024).toFixed(1)} GB`}
-                      </dd>
                     </div>
                     <div className="flex justify-between">
                       <dt className="text-slate-600">Active tenants</dt>
@@ -441,16 +432,6 @@ export function PlansPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                   min={1}
                   value={form.maxTotalMailboxes}
                   onChange={(e) => setForm({ ...form, maxTotalMailboxes: Number(e.target.value) })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Storage limit (MB)</label>
-                <input
-                  type="number"
-                  min={100}
-                  value={form.storageLimitMb}
-                  onChange={(e) => setForm({ ...form, storageLimitMb: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums"
                 />
               </div>

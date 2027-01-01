@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Link2, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { Copy, Eye, EyeOff, KeyRound, Link2, Mail, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { AdminUser, LicenceRow, SubscriptionPlan, TenantRow } from '../types/admin.ts';
 import {
@@ -55,7 +55,13 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     primaryDomain: '',
     contactEmail: '',
     planCode: 'free',
+    password: '',
+    sendPasswordResetLink: false,
   });
+  const [showPassword, setShowPassword] = useState(false);
+  const [copiedPassword, setCopiedPassword] = useState(false);
+  const [sendingResetFor, setSendingResetFor] = useState<string | null>(null);
+  const [lastResetLink, setLastResetLink] = useState<{ tenantId: string; email: string; url: string } | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<TenantDetailPayload | null>(null);
@@ -121,12 +127,58 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
     }
   }
 
+  function generateSecurePassword(length = 16): string {
+    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lower = 'abcdefghijkmnopqrstuvwxyz';
+    const digits = '23456789';
+    const symbols = '!@#$%^&*-_+=';
+    const all = upper + lower + digits + symbols;
+    const buf = new Uint32Array(length);
+    window.crypto.getRandomValues(buf);
+    const chars = [
+      upper[buf[0] % upper.length],
+      lower[buf[1] % lower.length],
+      digits[buf[2] % digits.length],
+      symbols[buf[3] % symbols.length],
+    ];
+    for (let i = 4; i < length; i++) {
+      chars.push(all[buf[i] % all.length]);
+    }
+    const shuffleBuf = new Uint32Array(chars.length);
+    window.crypto.getRandomValues(shuffleBuf);
+    for (let i = chars.length - 1; i > 0; i--) {
+      const j = shuffleBuf[i] % (i + 1);
+      [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    return chars.join('');
+  }
+
+  async function handleCopyText(text: string, markPassword = false) {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (markPassword) {
+        setCopiedPassword(true);
+        setTimeout(() => setCopiedPassword(false), 1800);
+      } else {
+        setNotice('Password setup link copied to clipboard.');
+      }
+    } catch {
+      setError('Unable to copy automatically — please copy the value manually.');
+    }
+  }
+
   async function handleCreateTenant(e: FormEvent) {
     e.preventDefault();
     setCreating(true);
     setError(null);
+    setLastResetLink(null);
     try {
-      const res = await apiRequest<{ tenant: TenantRow; clientSync?: { ok: boolean; queued: boolean; error?: string } }>('/api/admin/tenants', {
+      const trimmedPassword = form.password.trim();
+      const res = await apiRequest<{
+        tenant: TenantRow;
+        clientSync?: { ok: boolean; queued: boolean; error?: string };
+        passwordReset?: { ok: boolean; resetUrl?: string | null; sent?: boolean; error?: string } | null;
+      }>('/api/admin/tenants', {
         method: 'POST',
         body: JSON.stringify({
           tenantId: form.tenantId.trim() || undefined,
@@ -134,8 +186,24 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
           primaryDomain: form.primaryDomain,
           contactEmail: form.contactEmail,
           planCode: form.planCode,
+          password: trimmedPassword || undefined,
+          sendPasswordResetLink: form.sendPasswordResetLink || undefined,
         }),
       });
+      const resetNote = res.passwordReset
+        ? res.passwordReset.ok
+          ? res.passwordReset.resetUrl
+            ? ' Password setup link generated.'
+            : ' Password reset link sent.'
+          : ` Password reset link failed (${res.passwordReset.error || 'upstream error'}).`
+        : '';
+      if (res.passwordReset?.resetUrl) {
+        setLastResetLink({
+          tenantId: res.tenant.tenantId,
+          email: res.tenant.contactEmail,
+          url: res.passwordReset.resetUrl,
+        });
+      }
       setNotice(
         `Tenant ${res.tenant.tenantId} provisioned with active licence & signed entitlement.${
           res.clientSync?.ok
@@ -145,15 +213,48 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
               : res.clientSync?.error
                 ? ` Sync pending: ${res.clientSync.error}`
                 : ''
-        }`,
+        }${resetNote}`,
       );
       setShowCreate(false);
-      setForm({ tenantId: '', organizationName: '', primaryDomain: '', contactEmail: '', planCode: 'free' });
+      setShowPassword(false);
+      setForm({
+        tenantId: '',
+        organizationName: '',
+        primaryDomain: '',
+        contactEmail: '',
+        planCode: 'free',
+        password: '',
+        sendPasswordResetLink: false,
+      });
       await loadTenants();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to provision tenant.');
     } finally {
       setCreating(false);
+    }
+  }
+
+  async function handleSendPasswordReset(tenant: TenantRow) {
+    setSendingResetFor(tenant.tenantId);
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        email: string;
+        resetUrl?: string | null;
+        message?: string;
+        error?: string;
+      }>(`/api/admin/tenants/${encodeURIComponent(tenant.tenantId)}/password-reset-link`, {
+        method: 'POST',
+      });
+      if (res.resetUrl) {
+        setLastResetLink({ tenantId: tenant.tenantId, email: res.email, url: res.resetUrl });
+      }
+      setNotice(res.message || `Password reset link sent to ${res.email}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send password reset link.');
+    } finally {
+      setSendingResetFor(null);
     }
   }
 
@@ -293,22 +394,19 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
       }>('/api/admin/tenants/sync-from-mailharbor', { method: 'POST' });
 
       if (!res.ok) {
-        if (!res.listEndpointSupported) {
-          setShowLinkModal(true);
-          setNotice(
-            res.error ||
-              'MailHarbor does not expose a tenant list endpoint yet. Enter its Canonical Tenant ID below to import and link it directly.',
-          );
+        if (res.error) {
+          setError(res.error);
         } else {
-          setError(res.error || 'Unable to sync tenants from MailHarbor.');
+          setError('Unable to sync tenants from MailHarbor.');
         }
         return;
       }
 
+      const extraNote = !res.listEndpointSupported && res.error ? ` ${res.error}` : '';
       setNotice(
         `Synced ${res.total ?? 0} tenant(s) from MailHarbor (${res.createdCount ?? 0} imported, ${
           res.updatedCount ?? 0
-        } updated, ${res.linkedCount ?? 0} licence(s) pushed back live).`,
+        } updated, ${res.linkedCount ?? 0} licence(s) pushed back live).${extraNote}`,
       );
       await loadTenants();
     } catch (err) {
@@ -455,6 +553,34 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
 
       {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
       {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
+      {lastResetLink && (
+        <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="font-semibold">
+              Password setup link for {lastResetLink.email} ({lastResetLink.tenantId})
+            </div>
+            <div className="font-mono text-[11px] truncate mt-0.5 select-all">{lastResetLink.url}</div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleCopyText(lastResetLink.url)}
+              className="inline-flex items-center gap-1 rounded-md border border-blue-300 bg-white px-2.5 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100"
+            >
+              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+              Copy link
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastResetLink(null)}
+              className="text-blue-700 hover:text-blue-900"
+              aria-label="Dismiss reset link"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Search & Filter Toolbar */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -620,6 +746,17 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                             Reactivate
                           </button>
                         )}
+                        {canWrite && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(t)}
+                            title={`Delete ${t.organizationName}`}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            Delete
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -703,6 +840,70 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                   ))}
                 </select>
               </div>
+              <div className="sm:col-span-2 border-t border-slate-100 pt-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Set initial password (optional)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const generated = generateSecurePassword(16);
+                        setForm({ ...form, password: generated });
+                        setShowPassword(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <KeyRound className="w-3 h-3" aria-hidden="true" />
+                      Generate secure password
+                    </button>
+                    {form.password && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(form.password, true)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        <Copy className="w-3 h-3" aria-hidden="true" />
+                        {copiedPassword ? 'Copied' : 'Copy'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={form.password}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    placeholder="Leave blank to let tenant set via reset link"
+                    className="w-full rounded-lg border border-slate-300 pl-3 pr-10 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.sendPasswordResetLink}
+                      onChange={(e) => setForm({ ...form, sendPasswordResetLink: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span>Send password reset link so the new tenant can set their password</span>
+                  </label>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Passwords are sent solely over the signed server-to-server request to MailHarbor and are never stored in Mailcore Control.
+                </p>
+              </div>
             </div>
             <div className="flex justify-end gap-2.5 pt-2">
               <button
@@ -761,7 +962,18 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                     <span className="text-slate-400">·</span>
                     <span className="text-slate-500">Registered {formatDateTime(detail.tenant.registeredAt)}</span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canWrite && (
+                      <button
+                        type="button"
+                        disabled={sendingResetFor === detail.tenant.tenantId}
+                        onClick={() => handleSendPasswordReset(detail.tenant)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                      >
+                        <Mail className="w-3.5 h-3.5" aria-hidden="true" />
+                        {sendingResetFor === detail.tenant.tenantId ? 'Sending…' : 'Send Password Reset'}
+                      </button>
+                    )}
                     {canSync && (
                       <button
                         type="button"
@@ -783,7 +995,7 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                         className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
                       >
                         <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        Remove
+                        Delete
                       </button>
                     )}
                   </div>

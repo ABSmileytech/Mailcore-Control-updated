@@ -401,6 +401,8 @@ export async function provisionTenantOnClient(
     planCode?: string;
     enqueueOnFailure?: boolean;
     idempotencyKey?: string;
+    initialPassword?: string;
+    sendPasswordResetLink?: boolean;
   },
 ): Promise<OutboundApiResult> {
   const [tenant] = await db.select().from(tenants).where(eq(tenants.tenantId, tenantId)).limit(1);
@@ -448,6 +450,13 @@ export async function provisionTenantOnClient(
   if (planCode) {
     body['planCode'] = planCode;
   }
+  if (options?.initialPassword) {
+    body['password'] = options.initialPassword;
+    body['initialPassword'] = options.initialPassword;
+  }
+  if (options?.sendPasswordResetLink) {
+    body['sendPasswordResetLink'] = true;
+  }
 
   return callClientPlatformApi({
     method: 'POST',
@@ -457,6 +466,23 @@ export async function provisionTenantOnClient(
     eventType: options?.enqueueOnFailure ? 'tenant.provision' : undefined,
     enqueueOnFailure: options?.enqueueOnFailure ?? false,
     idempotencyKey: options?.idempotencyKey || `provision_${tenant.tenantId}`,
+  });
+}
+
+export async function requestTenantPasswordResetOnClient(
+  tenantId: string,
+  contactEmail?: string,
+): Promise<OutboundApiResult> {
+  const body: Record<string, unknown> = { tenantId };
+  if (contactEmail) {
+    body['email'] = contactEmail;
+  }
+  return callClientPlatformApi({
+    method: 'POST',
+    path: `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}/password-reset`,
+    body,
+    tenantId,
+    enqueueOnFailure: false,
   });
 }
 
