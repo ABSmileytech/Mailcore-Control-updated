@@ -89,6 +89,9 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
   const [clearing, setClearing] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<TenantRow | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [selectedTenantIds, setSelectedTenantIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkConfirm, setBulkConfirm] = useState<'suspend' | 'reactivate' | 'delete' | null>(null);
 
   async function loadTenants(query = search, filter = statusFilter) {
     setLoading(true);
@@ -102,11 +105,94 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
         apiRequest<{ plans: SubscriptionPlan[] }>('/api/admin/plans'),
       ]);
       setTenants(tRes.tenants);
+      setSelectedTenantIds((prev) => prev.filter((id) => tRes.tenants.some((t) => t.tenantId === id)));
       setPlans(pRes.plans);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load tenants.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  const allTenantsSelected = tenants.length > 0 && selectedTenantIds.length === tenants.length;
+  const someTenantsSelected = selectedTenantIds.length > 0 && selectedTenantIds.length < tenants.length;
+
+  function toggleSelectAllTenants() {
+    if (allTenantsSelected) setSelectedTenantIds([]);
+    else setSelectedTenantIds(tenants.map((t) => t.tenantId));
+  }
+
+  function toggleSelectTenant(tenantId: string) {
+    setSelectedTenantIds((prev) =>
+      prev.includes(tenantId) ? prev.filter((id) => id !== tenantId) : [...prev, tenantId],
+    );
+  }
+
+  async function handleBulkSyncTenants() {
+    if (selectedTenantIds.length === 0) return;
+    setBulkBusy(true);
+    setError(null);
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      for (const id of selectedTenantIds) {
+        try {
+          await apiRequest(`/api/admin/tenants/${encodeURIComponent(id)}/sync`, { method: 'POST' });
+          okCount += 1;
+        } catch {
+          failCount += 1;
+        }
+      }
+      setNotice(
+        `Synced ${okCount} selected tenant(s)${failCount > 0 ? ` (${failCount} failed)` : ''}.`,
+      );
+      await loadTenants();
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleBulkTenantConfirm() {
+    if (!bulkConfirm || selectedTenantIds.length === 0) return;
+    setBulkBusy(true);
+    setError(null);
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      for (const id of selectedTenantIds) {
+        try {
+          if (bulkConfirm === 'suspend') {
+            await apiRequest(`/api/admin/tenants/${encodeURIComponent(id)}/suspend`, {
+              method: 'POST',
+              body: JSON.stringify({ reason: 'Bulk suspension by administrator' }),
+            });
+          } else if (bulkConfirm === 'reactivate') {
+            await apiRequest(`/api/admin/tenants/${encodeURIComponent(id)}/reactivate`, {
+              method: 'POST',
+            });
+          } else {
+            await apiRequest(`/api/admin/tenants/${encodeURIComponent(id)}`, {
+              method: 'DELETE',
+            });
+          }
+          okCount += 1;
+        } catch {
+          failCount += 1;
+        }
+      }
+      if (bulkConfirm === 'delete' && selectedId && selectedTenantIds.includes(selectedId)) {
+        setSelectedId(null);
+        setDetail(null);
+      }
+      const verb = bulkConfirm === 'suspend' ? 'Suspended' : bulkConfirm === 'reactivate' ? 'Reactivated' : 'Removed';
+      setNotice(
+        `${verb} ${okCount} tenant(s)${failCount > 0 ? ` (${failCount} failed)` : ''}.`,
+      );
+      setSelectedTenantIds([]);
+      setBulkConfirm(null);
+      await loadTenants();
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -622,10 +708,68 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
         </div>
       </div>
 
+      {/* Bulk Actions Bar */}
+      {!loading && selectedTenantIds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs">
+          <span className="font-medium text-slate-700">{selectedTenantIds.length} tenant(s) selected</span>
+          <div className="flex flex-wrap items-center gap-2">
+            {canSync && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={handleBulkSyncTenants}
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
+              >
+                Sync Selected
+              </button>
+            )}
+            {canSuspend && (
+              <>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => setBulkConfirm('suspend')}
+                  className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+                >
+                  Suspend Selected
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => setBulkConfirm('reactivate')}
+                  className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                >
+                  Reactivate Selected
+                </button>
+              </>
+            )}
+            {canWrite && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setBulkConfirm('delete')}
+                className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 font-medium text-red-700 hover:bg-red-100 disabled:opacity-60"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                Delete Selected
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setSelectedTenantIds([])}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-600 hover:bg-slate-50"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Tenant Table */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         {loading ? (
-          <TableSkeleton rows={5} cols={6} />
+          <TableSkeleton rows={5} cols={7} />
         ) : tenants.length === 0 ? (
           <div className="px-6 py-12 text-center">
             <p className="text-sm font-semibold text-slate-900">No tenants match your criteria</p>
@@ -666,7 +810,19 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                 <tr>
-                  <th className="px-5 py-3 font-medium">Tenant / Domain</th>
+                  <th className="w-10 pl-5 pr-2 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all tenants"
+                      checked={allTenantsSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = someTenantsSelected;
+                      }}
+                      onChange={toggleSelectAllTenants}
+                      className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-blue-600"
+                    />
+                  </th>
+                  <th className="px-4 py-3 font-medium">Tenant / Domain</th>
                   <th className="px-4 py-3 font-medium">Subscription</th>
                   <th className="px-4 py-3 font-medium text-right">Users</th>
                   <th className="px-4 py-3 font-medium text-right">Mailboxes</th>
@@ -676,9 +832,20 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {tenants.map((t) => (
-                  <tr key={t.tenantId} className="hover:bg-slate-50/70">
-                    <td className="px-5 py-3">
+                {tenants.map((t) => {
+                  const isSelected = selectedTenantIds.includes(t.tenantId);
+                  return (
+                  <tr key={t.tenantId} className={isSelected ? 'bg-blue-50/40' : 'hover:bg-slate-50/70'}>
+                    <td className="w-10 pl-5 pr-2 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select tenant ${t.organizationName}`}
+                        checked={isSelected}
+                        onChange={() => toggleSelectTenant(t.tenantId)}
+                        className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-blue-600"
+                      />
+                    </td>
+                    <td className="px-4 py-3">
                       <button
                         type="button"
                         onClick={() => openDetail(t.tenantId)}
@@ -762,7 +929,8 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1256,6 +1424,36 @@ export function TenantsPage({ currentAdmin }: { currentAdmin: AdminUser }) {
         busy={deleting}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={handleDeleteTenant}
+      />
+
+      {/* Confirmation Modal for Bulk Tenant Actions */}
+      <ConfirmModal
+        open={Boolean(bulkConfirm)}
+        title={
+          bulkConfirm === 'suspend'
+            ? `Suspend ${selectedTenantIds.length} selected tenant(s)?`
+            : bulkConfirm === 'reactivate'
+              ? `Reactivate ${selectedTenantIds.length} selected tenant(s)?`
+              : `Delete ${selectedTenantIds.length} selected tenant(s)?`
+        }
+        description={
+          bulkConfirm === 'suspend'
+            ? 'Selected tenants will be suspended and synced to MailHarbor without deleting any customer mailbox data.'
+            : bulkConfirm === 'reactivate'
+              ? 'Selected tenants will be reactivated and synced live to MailHarbor.'
+              : 'Selected tenant records and their local subscriptions, licences, entitlements, and queued sync items will be removed from Mailcore Control only. MailHarbor data is untouched.'
+        }
+        confirmLabel={
+          bulkConfirm === 'suspend'
+            ? 'Suspend Selected'
+            : bulkConfirm === 'reactivate'
+              ? 'Reactivate Selected'
+              : 'Delete Selected'
+        }
+        destructive={bulkConfirm === 'suspend' || bulkConfirm === 'delete'}
+        busy={bulkBusy}
+        onCancel={() => setBulkConfirm(null)}
+        onConfirm={handleBulkTenantConfirm}
       />
     </div>
   );
