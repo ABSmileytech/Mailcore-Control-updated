@@ -142,5 +142,32 @@ if (pool) {
   dbInstance = createInMemoryDb(schema);
 }
 
-export const db = dbInstance;
-export const isInMemoryDb = !pool;
+export let db: NodePgDatabase<typeof schema> = dbInstance;
+export let isInMemoryDb = !pool;
+
+export async function ensureDevDbFallback(): Promise<void> {
+  if (!pool || process.env['NODE_ENV'] === 'production' || process.env['VERCEL']) {
+    return;
+  }
+  try {
+    await Promise.race([
+      pool.query('SELECT 1'),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(Object.assign(new Error('DB probe timeout'), { code: 'ETIMEDOUT' })), 2500),
+      ),
+    ]);
+  } catch (error) {
+    const classified = classifyDbError(error);
+    console.warn(
+      `[Mailcore] ${classified || 'PostgreSQL unreachable in development'} — falling back to in-memory store for preview.`,
+    );
+    try {
+      await pool.end();
+    } catch {
+      // ignore pool close errors
+    }
+    pool = null;
+    db = createInMemoryDb(schema);
+    isInMemoryDb = true;
+  }
+}

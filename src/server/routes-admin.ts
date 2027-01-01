@@ -27,7 +27,7 @@ import {
   requirePermission,
   type AdminRequest,
 } from './auth-middleware.ts';
-import { callClientPlatformApi, retrySyncQueueItem } from './client-api.ts';
+import { callClientPlatformApi, normalizeClientBaseUrl, retrySyncQueueItem } from './client-api.ts';
 import {
   generateLicenceKey,
   getPlatformKeyId,
@@ -2001,8 +2001,12 @@ adminRouter.put('/settings', requirePermission('settings.write'), async (req: Ad
     ]);
 
     const updatedKeys: string[] = [];
-    for (const [key, value] of Object.entries(payload || {})) {
+    for (const [key, rawValue] of Object.entries(payload || {})) {
       if (!allowedKeys.has(key)) continue;
+      const value =
+        key === 'client_api_base_url' && typeof rawValue === 'string'
+          ? normalizeClientBaseUrl(rawValue)
+          : rawValue;
       await db
         .update(platformSettings)
         .set({ value, updatedByAdminId: req.admin!.id, updatedAt: new Date() })

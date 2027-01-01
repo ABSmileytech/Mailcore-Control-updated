@@ -19,6 +19,22 @@ export interface OutboundApiResult {
   error?: string;
 }
 
+export function normalizeClientBaseUrl(raw: string): string {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanedPath = parsed.pathname
+      .replace(/\/api\/v1\/platform(\/.*)?$/i, '')
+      .replace(/\/+$/, '');
+    return `${parsed.origin}${cleanedPath}`;
+  } catch {
+    return trimmed
+      .replace(/\/api\/v1\/platform(\/.*)?$/i, '')
+      .replace(/\/+$/, '');
+  }
+}
+
 export async function callClientPlatformApi(options: {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH';
   path: string;
@@ -32,19 +48,21 @@ export async function callClientPlatformApi(options: {
     'client_api_base_url',
     process.env['CLIENT_API_BASE_URL'] || '',
   );
-  const baseUrl = (rawBaseUrl || '').trim().replace(/\/+$/, '');
+  const baseUrl = normalizeClientBaseUrl(rawBaseUrl || '');
   const timeoutMs = await getSettingValue<number>('api_timeout_ms', 8000);
   const maxAttempts = await getSettingValue<number>('api_retry_max_attempts', 5);
   const rawBody = options.body !== undefined ? JSON.stringify(options.body) : '';
+  const bodyHash = sha256Hex(rawBody);
   const idemKey = options.idempotencyKey || `idem_${crypto.randomUUID()}`;
   const kp = getActiveAsymmetricKeyPair();
+  const initialPath = options.path.startsWith('/') ? options.path : `/${options.path}`;
 
   // Sign every outbound MailHarbor request with an asymmetric JWT (EdDSA / RS256 / ES256)
-  const signedJwt = signAsymmetricJwt(
+  let signedJwt = signAsymmetricJwt(
     {
       method: options.method,
-      path: options.path,
-      bodyHash: sha256Hex(rawBody),
+      path: initialPath,
+      bodyHash,
       tenantId: options.tenantId ?? undefined,
     },
     { ttlSeconds: 120 },
@@ -59,7 +77,7 @@ export async function callClientPlatformApi(options: {
         tenantId: options.tenantId,
         payload: {
           method: options.method,
-          path: options.path,
+          path: initialPath,
           body: options.body ?? null,
           idempotencyKey: idemKey,
         },
@@ -70,7 +88,7 @@ export async function callClientPlatformApi(options: {
     await db.insert(apiRequestLogs).values({
       direction: 'outbound',
       method: options.method,
-      endpoint: options.path,
+      endpoint: initialPath,
       tenantId: options.tenantId ?? null,
       statusCode: 0,
       latencyMs: 0,
@@ -97,7 +115,7 @@ export async function callClientPlatformApi(options: {
     await db.insert(apiRequestLogs).values({
       direction: 'outbound',
       method: options.method,
-      endpoint: options.path,
+      endpoint: initialPath,
       tenantId: options.tenantId ?? null,
       statusCode: 0,
       latencyMs: 0,
@@ -118,24 +136,56 @@ export async function callClientPlatformApi(options: {
     };
   }
 
-  const targetUrl = `${baseUrl}${options.path.startsWith('/') ? options.path : `/${options.path}`}`;
+  let targetUrl = `${baseUrl}${initialPath}`;
+  let currentPath = initialPath;
   const startedAt = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs, 1000), 30000));
 
   try {
-    const res = await fetch(targetUrl, {
-      method: options.method,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${signedJwt.token}`,
-        'X-Platform-Key-Id': kp.keyId,
-        'X-Platform-Algorithm': kp.algorithm,
-        'X-Idempotency-Key': idemKey,
-      },
-      body: options.method === 'GET' ? undefined : rawBody,
-      signal: controller.signal,
-    });
+    let res!: globalThis.Response;
+    // Follow redirects manually so fetch() never downgrades POST/PUT/PATCH to GET on 301/302/303
+    for (let hop = 0; hop <= 3; hop++) {
+      res = await fetch(targetUrl, {
+        method: options.method,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${signedJwt.token}`,
+          'X-Platform-Key-Id': kp.keyId,
+          'X-Platform-Algorithm': kp.algorithm,
+          'X-Idempotency-Key': idemKey,
+        },
+        body: options.method === 'GET' ? undefined : rawBody,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      const isRedirect = res.status >= 301 && res.status <= 308 && res.status !== 304;
+      const location = res.headers.get('location');
+      if (!isRedirect || !location || hop === 3) {
+        break;
+      }
+
+      const nextUrl = new URL(location, targetUrl);
+      const nextCheck = validateOutboundBaseUrl(nextUrl.origin);
+      if (!nextCheck.safe) {
+        throw new Error(`Blocked redirect target: ${nextCheck.reason}`);
+      }
+      targetUrl = nextUrl.toString();
+      if (nextUrl.pathname !== currentPath) {
+        currentPath = nextUrl.pathname;
+        signedJwt = signAsymmetricJwt(
+          {
+            method: options.method,
+            path: currentPath,
+            bodyHash,
+            tenantId: options.tenantId ?? undefined,
+          },
+          { ttlSeconds: 120 },
+        );
+      }
+    }
+
     const latencyMs = Date.now() - startedAt;
     const text = await res.text();
     let parsed: unknown = null;
@@ -145,25 +195,32 @@ export async function callClientPlatformApi(options: {
       parsed = { raw: text.slice(0, 500) };
     }
 
+    const upstreamError =
+      parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>)['error'] === 'string'
+        ? String((parsed as Record<string, unknown>)['error'])
+        : null;
+
     await db.insert(apiRequestLogs).values({
       direction: 'outbound',
       method: options.method,
-      endpoint: options.path,
+      endpoint: currentPath,
       tenantId: options.tenantId ?? null,
       statusCode: res.status,
       latencyMs,
       idempotencyKey: idemKey,
       keyId: kp.keyId,
-      errorMessage: res.ok ? null : `HTTP ${res.status}`,
+      errorMessage: res.ok ? null : upstreamError ? `HTTP ${res.status}: ${upstreamError}` : `HTTP ${res.status}`,
     });
 
     if (!res.ok) {
-      const errMsg = `MailHarbor API returned HTTP ${res.status}`;
+      const errMsg = upstreamError
+        ? `MailHarbor API returned HTTP ${res.status}: ${upstreamError}`
+        : `MailHarbor API returned HTTP ${res.status}`;
       if (options.enqueueOnFailure && options.eventType) {
         await enqueueSyncEvent({
           eventType: options.eventType,
           tenantId: options.tenantId,
-          payload: { method: options.method, path: options.path, body: options.body ?? null, idempotencyKey: idemKey },
+          payload: { method: options.method, path: initialPath, body: options.body ?? null, idempotencyKey: idemKey },
           maxAttempts,
           lastError: errMsg,
         });
@@ -288,10 +345,13 @@ export async function retrySyncQueueItem(queueId: number) {
     entitlementId?: number;
   };
 
+  const retryPath = payload.path || '/api/v1/platform/health';
+  const retryMethod = payload.method || (/\/health\/?$/.test(retryPath) ? 'GET' : 'POST');
+
   const result = await callClientPlatformApi({
-    method: payload.method || 'POST',
-    path: payload.path || '/api/v1/platform/health',
-    body: payload.body ?? undefined,
+    method: retryMethod,
+    path: retryPath,
+    body: retryMethod === 'GET' ? undefined : (payload.body ?? undefined),
     tenantId: item.tenantId ?? undefined,
     idempotencyKey: payload.idempotencyKey,
     enqueueOnFailure: false,

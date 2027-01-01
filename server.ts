@@ -4,11 +4,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { createApp } from './src/server/app.ts';
+import { ensureDevDbFallback } from './src/db/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
+  await ensureDevDbFallback();
   const app = createApp();
 
   const isProd = process.env['NODE_ENV'] === 'production';

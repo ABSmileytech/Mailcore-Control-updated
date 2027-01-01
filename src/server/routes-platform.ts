@@ -74,6 +74,36 @@ async function logSuccess(req: AdminRequest, statusCode: number, startedAt: numb
   });
 }
 
+// Enforce allowed HTTP methods before auth so wrong methods return a clean 405 instead of 401/404
+const ALLOWED_METHODS_BY_ROUTE: Array<{ pattern: RegExp; methods: string[] }> = [
+  { pattern: /^\/health\/?$/, methods: ['GET'] },
+  { pattern: /^\/tenants\/?$/, methods: ['POST'] },
+  { pattern: /^\/licences\/validate\/?$/, methods: ['POST'] },
+  { pattern: /^\/tenants\/[^/]+\/?$/, methods: ['GET'] },
+  { pattern: /^\/tenants\/[^/]+\/status\/?$/, methods: ['PATCH'] },
+  { pattern: /^\/tenants\/[^/]+\/subscription\/?$/, methods: ['PUT'] },
+  { pattern: /^\/tenants\/[^/]+\/usage\/?$/, methods: ['GET', 'POST'] },
+];
+
+platformRouter.use((req, res, next) => {
+  if (req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const routePath = req.path;
+  const matched = ALLOWED_METHODS_BY_ROUTE.find((entry) => entry.pattern.test(routePath));
+  if (matched && !matched.methods.includes(req.method)) {
+    res.setHeader('Allow', matched.methods.join(', '));
+    res.status(405).json({
+      error: `Method ${req.method} is not allowed on this endpoint. Use ${matched.methods.join(' or ')}.`,
+      code: 'METHOD_NOT_ALLOWED',
+      allowedMethods: matched.methods,
+    });
+    return;
+  }
+  next();
+});
+
 // All /api/v1/platform/* routes require HMAC-SHA256 signature + timestamp + nonce replay check
 platformRouter.use(requirePlatformSignature);
 
