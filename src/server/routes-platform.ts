@@ -20,6 +20,7 @@ import { verifyEntitlementSignature } from './crypto.ts';
 import {
   buildSignableEntitlementObject,
   issueSignedEntitlement,
+  makeUnassignedLicenceKey,
   provisionTenantIdempotent,
   signEntitlementAsymmetricToken,
 } from './entitlements.ts';
@@ -365,7 +366,7 @@ platformRouter.put('/tenants/:tenantId/subscription', async (req: AdminRequest, 
 
     const entitlement = await issueSignedEntitlement({
       tenantId,
-      licenceKey: licence?.licenceKey || 'UNASSIGNED',
+      licenceKey: licence?.status === 'active' ? licence.licenceKey : makeUnassignedLicenceKey(tenantId),
       plan,
       status: sub.status,
     });

@@ -25,9 +25,14 @@ import {
 } from '../src/server/asymmetric-jwt.ts';
 import {
   extractRemoteEntitlementVersion,
+  isLicenceKeyConflictResponse,
   isStaleEntitlementVersionResponse,
   isTenantNotFoundResponse,
 } from '../src/server/client-api.ts';
+import {
+  isPlaceholderLicenceKey,
+  makeUnassignedLicenceKey,
+} from '../src/server/entitlements.ts';
 
 describe('Administrator Authentication & Cryptography', () => {
   it('hashes passwords with unique per-user salt via scrypt and verifies accurately', async () => {
@@ -353,5 +358,32 @@ describe('Outbound MailHarbor 404 Tenant Auto-Provision Detection', () => {
       9,
     );
     assert.equal(extractRemoteEntitlementVersion({ ok: true }), null);
+  });
+
+  it('generates distinct per-tenant unassigned keys and detects 409 licence-key conflicts', () => {
+    const keyA = makeUnassignedLicenceKey('32251cab-d89a-49fc-9093-a596c99d460b');
+    const keyB = makeUnassignedLicenceKey('5375bf6e-24e1-4d6d-b538-19bac0e3b446');
+    assert.notEqual(keyA, keyB);
+    assert.equal(keyA, makeUnassignedLicenceKey('32251cab-d89a-49fc-9093-a596c99d460b'));
+    assert.equal(isPlaceholderLicenceKey('UNASSIGNED'), true);
+    assert.equal(isPlaceholderLicenceKey(keyA), true);
+    assert.equal(isPlaceholderLicenceKey('MC-1234-5678-90AB-CDEF'), false);
+
+    assert.equal(
+      isLicenceKeyConflictResponse({
+        statusCode: 409,
+        error: 'MailHarbor API returned HTTP 409: This licence key is already assigned to a different tenant.',
+        data: null,
+      }),
+      true,
+    );
+    assert.equal(
+      isLicenceKeyConflictResponse({
+        statusCode: 409,
+        error: 'MailHarbor API returned HTTP 409: Stale entitlement version ignored.',
+        data: null,
+      }),
+      false,
+    );
   });
 });

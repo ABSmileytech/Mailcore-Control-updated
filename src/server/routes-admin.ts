@@ -32,6 +32,7 @@ import {
   callClientTenantApiWithAutoProvision,
   enqueueSyncEvent,
   extractRemoteEntitlementVersion,
+  isLicenceKeyConflictResponse,
   isStaleEntitlementVersionResponse,
   isTenantNotFoundResponse,
   normalizeClientBaseUrl,
@@ -52,7 +53,9 @@ import {
 import {
   buildSignableEntitlementObject,
   getDefaultPlan,
+  isPlaceholderLicenceKey,
   issueSignedEntitlement,
+  makeUnassignedLicenceKey,
   provisionTenantIdempotent,
   signEntitlementAsymmetricToken,
 } from './entitlements.ts';
@@ -89,11 +92,14 @@ function buildSubscriptionPushBody(params: {
   entitlement: typeof entitlements.$inferSelect;
   entitlementToken: string;
 }) {
+  const effectiveLicenceKey =
+    params.licence?.licenceKey ??
+    (isPlaceholderLicenceKey(params.entitlement.licenceKey) ? null : params.entitlement.licenceKey);
   return {
     tenantId: params.tenantId,
     planCode: params.entitlement.planCode,
     status: params.entitlement.status,
-    licenceKey: params.licence?.licenceKey ?? params.entitlement.licenceKey,
+    licenceKey: effectiveLicenceKey,
     licence: params.licence ?? null,
     subscription: params.subscription ?? null,
     limits: {
@@ -119,6 +125,31 @@ async function pushTenantEntitlementToClient(params: {
 }) {
   const shouldEnqueue = params.enqueueOnFailure ?? true;
   let activeEntitlement = params.entitlement;
+
+  // Automatically migrate legacy shared literal "UNASSIGNED" rows to a tenant-unique key
+  // so MailHarbor never rejects them with HTTP 409 "This licence key is already assigned to a different tenant."
+  if (activeEntitlement.licenceKey.trim().toUpperCase() === 'UNASSIGNED') {
+    const [plan] = await db
+      .select()
+      .from(subscriptionPlans)
+      .where(eq(subscriptionPlans.code, activeEntitlement.planCode));
+    if (plan) {
+      activeEntitlement = await issueSignedEntitlement({
+        tenantId: params.tenantId,
+        licenceKey: makeUnassignedLicenceKey(params.tenantId),
+        plan,
+        status: activeEntitlement.status,
+        expiresAt: activeEntitlement.expiresAt,
+        minVersion: activeEntitlement.version + 1,
+        overrides: {
+          maxUsers: activeEntitlement.maxUsers,
+          maxConnectedAccounts: activeEntitlement.maxConnectedAccounts,
+          maxTotalMailboxes: activeEntitlement.maxTotalMailboxes,
+          storageLimitMb: activeEntitlement.storageLimitMb,
+        },
+      });
+    }
+  }
 
   const signAndBuildBody = (ent: typeof entitlements.$inferSelect) => {
     const entitlementToken = signEntitlementAsymmetricToken(ent).token;
@@ -224,6 +255,52 @@ async function pushTenantEntitlementToClient(params: {
     }
   }
 
+  // Auto-recover from HTTP 409 "This licence key is already assigned to a different tenant."
+  // when there is no real active licence or the entitlement carried a placeholder key
+  if (
+    !clientSync.ok &&
+    isLicenceKeyConflictResponse(clientSync) &&
+    (!params.licence || isPlaceholderLicenceKey(activeEntitlement.licenceKey))
+  ) {
+    const [plan] = await db
+      .select()
+      .from(subscriptionPlans)
+      .where(eq(subscriptionPlans.code, activeEntitlement.planCode));
+    if (plan) {
+      activeEntitlement = await issueSignedEntitlement({
+        tenantId: params.tenantId,
+        licenceKey: makeUnassignedLicenceKey(params.tenantId),
+        plan,
+        status: activeEntitlement.status,
+        expiresAt: activeEntitlement.expiresAt,
+        minVersion: activeEntitlement.version + 1,
+        overrides: {
+          maxUsers: activeEntitlement.maxUsers,
+          maxConnectedAccounts: activeEntitlement.maxConnectedAccounts,
+          maxTotalMailboxes: activeEntitlement.maxTotalMailboxes,
+          storageLimitMb: activeEntitlement.storageLimitMb,
+        },
+      });
+      try {
+        body = signAndBuildBody(activeEntitlement);
+        clientSync = await callClientTenantApiWithAutoProvision({
+          method: 'PUT',
+          path: subPath,
+          tenantId: params.tenantId,
+          planCode: activeEntitlement.planCode,
+          eventType: params.eventType,
+          enqueueOnFailure: false,
+          body,
+        });
+      } catch (err) {
+        return {
+          ...clientSync,
+          error: err instanceof Error ? err.message : 'Unable to re-sign entitlement JWT token.',
+        };
+      }
+    }
+  }
+
   if (clientSync.ok) {
     await db
       .update(entitlements)
@@ -289,7 +366,7 @@ async function revertTenantToFreePlan(params: {
 
   const freeEntitlement = await issueSignedEntitlement({
     tenantId: params.tenantId,
-    licenceKey: 'UNASSIGNED',
+    licenceKey: makeUnassignedLicenceKey(params.tenantId),
     plan: freePlan,
     status: 'active',
     expiresAt: null,
@@ -884,7 +961,7 @@ async function upsertAndLinkMailharborTenant(remote: RemoteMailharborTenantInput
   if (!entitlement && plan) {
     entitlement = await issueSignedEntitlement({
       tenantId: remote.tenantId,
-      licenceKey: licence?.licenceKey || 'UNASSIGNED',
+      licenceKey: licence?.licenceKey || makeUnassignedLicenceKey(remote.tenantId),
       plan,
       status: subscription?.status || remote.status,
       expiresAt: licence?.expiresAt ?? subscription?.endsAt ?? null,
@@ -897,9 +974,14 @@ async function upsertAndLinkMailharborTenant(remote: RemoteMailharborTenantInput
     typeof remote.remoteEntitlementVersion === 'number' &&
     entitlement.version <= remote.remoteEntitlementVersion
   ) {
+    const safeKey =
+      licence?.licenceKey ||
+      (isPlaceholderLicenceKey(entitlement.licenceKey)
+        ? makeUnassignedLicenceKey(remote.tenantId)
+        : entitlement.licenceKey);
     entitlement = await issueSignedEntitlement({
       tenantId: remote.tenantId,
-      licenceKey: licence?.licenceKey || entitlement.licenceKey || 'UNASSIGNED',
+      licenceKey: safeKey,
       plan,
       status: subscription?.status || remote.status,
       expiresAt: licence?.expiresAt ?? subscription?.endsAt ?? null,
@@ -1630,6 +1712,8 @@ adminRouter.post('/tenants/:tenantId/sync', requirePermission('integrations.mana
       .orderBy(desc(entitlements.version))
       .limit(1);
 
+    const activeLicence = latestLicence?.status === 'active' ? latestLicence : null;
+
     if (!latestEntitlement && sub) {
       const [plan] = await db
         .select()
@@ -1638,10 +1722,10 @@ adminRouter.post('/tenants/:tenantId/sync', requirePermission('integrations.mana
       if (plan) {
         latestEntitlement = await issueSignedEntitlement({
           tenantId,
-          licenceKey: latestLicence?.licenceKey || 'UNASSIGNED',
+          licenceKey: activeLicence?.licenceKey || makeUnassignedLicenceKey(tenantId),
           plan,
           status: sub.status,
-          expiresAt: latestLicence?.expiresAt ?? sub.endsAt ?? null,
+          expiresAt: activeLicence?.expiresAt ?? sub.endsAt ?? null,
           overrides: {
             maxUsers: sub.customMaxUsers,
             maxConnectedAccounts: sub.customMaxConnectedAccounts,
@@ -1656,7 +1740,7 @@ adminRouter.post('/tenants/:tenantId/sync', requirePermission('integrations.mana
       ? await pushTenantEntitlementToClient({
           tenantId,
           subscription: sub ?? null,
-          licence: latestLicence ?? null,
+          licence: activeLicence,
           entitlement: latestEntitlement,
           eventType: 'tenant.synced',
           enqueueOnFailure: true,
@@ -1795,12 +1879,13 @@ adminRouter.patch('/plans/:id', requirePermission('plans.write'), async (req: Ad
         .orderBy(desc(licences.issuedAt))
         .limit(1);
 
+      const activeLicence = latestLicence?.status === 'active' ? latestLicence : null;
       const newEntitlement = await issueSignedEntitlement({
         tenantId: sub.tenantId,
-        licenceKey: latestLicence?.licenceKey || 'UNASSIGNED',
+        licenceKey: activeLicence?.licenceKey || makeUnassignedLicenceKey(sub.tenantId),
         plan: updated,
         status: sub.status,
-        expiresAt: latestLicence?.expiresAt ?? sub.endsAt ?? null,
+        expiresAt: activeLicence?.expiresAt ?? sub.endsAt ?? null,
         overrides: {
           maxUsers: sub.customMaxUsers,
           maxConnectedAccounts: sub.customMaxConnectedAccounts,
@@ -1812,7 +1897,7 @@ adminRouter.patch('/plans/:id', requirePermission('plans.write'), async (req: Ad
       const syncRes = await pushTenantEntitlementToClient({
         tenantId: sub.tenantId,
         subscription: sub,
-        licence: latestLicence ?? null,
+        licence: activeLicence,
         entitlement: newEntitlement,
         eventType: 'entitlement.updated',
         enqueueOnFailure: true,
@@ -1995,9 +2080,10 @@ adminRouter.put('/subscriptions/:tenantId', requirePermission('subscriptions.wri
       .orderBy(desc(licences.issuedAt))
       .limit(1);
 
+    const activeLicence = latestLicence?.status === 'active' ? latestLicence : null;
     const entitlement = await issueSignedEntitlement({
       tenantId,
-      licenceKey: latestLicence?.licenceKey || 'UNASSIGNED',
+      licenceKey: activeLicence?.licenceKey || makeUnassignedLicenceKey(tenantId),
       plan,
       status: sub.status,
       overrides: {
@@ -2011,7 +2097,7 @@ adminRouter.put('/subscriptions/:tenantId', requirePermission('subscriptions.wri
     const clientSync = await pushTenantEntitlementToClient({
       tenantId,
       subscription: sub,
-      licence: latestLicence ?? null,
+      licence: activeLicence,
       entitlement,
       eventType: 'subscription.updated',
       enqueueOnFailure: true,

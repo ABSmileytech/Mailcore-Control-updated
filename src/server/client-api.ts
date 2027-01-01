@@ -406,6 +406,22 @@ export function isStaleEntitlementVersionResponse(
   return combined.includes('stale') || (combined.includes('version') && combined.includes('entitlement'));
 }
 
+export function isLicenceKeyConflictResponse(
+  result: Pick<OutboundApiResult, 'statusCode' | 'error' | 'data'>,
+): boolean {
+  if (result.statusCode !== 409) return false;
+  const parts: string[] = [];
+  if (typeof result.error === 'string') parts.push(result.error);
+  if (result.data && typeof result.data === 'object') {
+    const record = result.data as Record<string, unknown>;
+    if (typeof record['error'] === 'string') parts.push(record['error']);
+    if (typeof record['message'] === 'string') parts.push(record['message']);
+  }
+  const combined = parts.join(' ').toLowerCase();
+  const mentionsLicence = combined.includes('licence key') || combined.includes('license key');
+  return mentionsLicence && (combined.includes('different tenant') || combined.includes('already assigned'));
+}
+
 export function extractRemoteEntitlementVersion(data: unknown): number | null {
   if (!data || typeof data !== 'object') return null;
   const root = data as Record<string, unknown>;

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { desc, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
@@ -11,6 +12,17 @@ import {
 import { generateLicenceKey, signEntitlementPayload } from './crypto.ts';
 import { signAsymmetricJwt } from './asymmetric-jwt.ts';
 import { getSettingValue } from './audit.ts';
+
+export function isPlaceholderLicenceKey(key: string | null | undefined): boolean {
+  if (!key) return true;
+  const trimmed = key.trim().toUpperCase();
+  return trimmed === 'UNASSIGNED' || trimmed.startsWith('UNASSIGNED-');
+}
+
+export function makeUnassignedLicenceKey(tenantId: string): string {
+  const hash = crypto.createHash('sha256').update(`unassigned:${tenantId}`).digest('hex').slice(0, 12).toUpperCase();
+  return `UNASSIGNED-${hash}`;
+}
 
 export function signEntitlementAsymmetricToken(entitlement: {
   tenantId: string;
